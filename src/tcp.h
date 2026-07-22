@@ -31,6 +31,7 @@ struct stack;
 enum tcp_state {
     TCP_CLOSED = 0,
     TCP_LISTEN,
+    TCP_SYN_SENT,
     TCP_SYN_RCVD,
     TCP_ESTABLISHED,
     TCP_FIN_WAIT_1,
@@ -97,6 +98,12 @@ struct tcp_conn {
     /* Send sequence space (RFC 9293 §3.3.1). */
     uint32_t snd_una; /* oldest unacknowledged sequence number      */
     uint32_t snd_nxt; /* next sequence number to send               */
+    /* Highest sequence number ever transmitted. A retransmission timeout
+     * rewinds snd_nxt to snd_una to resend, but the peer may already hold —
+     * and be acknowledging — data beyond that point. Validating incoming
+     * ACKs against snd_nxt would then reject those perfectly good ACKs and
+     * wedge the connection, so validation uses this high-water mark. */
+    uint32_t snd_max;
     uint32_t iss;     /* our initial send sequence number           */
     uint32_t snd_wnd; /* peer's advertised window, already unscaled */
 
@@ -173,6 +180,13 @@ struct tcp_conn {
     int      closed_notified; /* on_close has fired                    */
     int      app_notified;    /* already handed out by tcp_accept()    */
 
+    /* Callbacks are copied onto the connection rather than reached through
+     * the listener, because an actively-opened connection has no listener. */
+    tcp_accept_cb on_accept;
+    tcp_recv_cb   on_recv;
+    tcp_close_cb  on_close;
+    void         *cb_user; /* passed to on_accept; app then sets `user` */
+
     struct tcp_listener *listener;
     void *user;
 };
@@ -182,6 +196,18 @@ struct tcp_conn {
  * selects the pull-style tcp_recv() API for that listener. */
 int tcp_listen(struct stack *s, uint16_t port, tcp_accept_cb on_accept,
                tcp_recv_cb on_recv, tcp_close_cb on_close, void *user);
+
+/* Actively open a connection: allocate a control block, emit a SYN carrying
+ * our option offers, and enter SYN_SENT. Returns the connection, or NULL if
+ * the table is full. on_accept fires when the handshake completes.
+ *
+ * This is what lets two instances of the stack talk to each other, which in
+ * turn is what makes the loss/reordering simulator in tests/test_sim.c
+ * possible — both ends of that link are this code. */
+struct tcp_conn *tcp_connect(struct stack *s, uint32_t dst_ip, uint16_t dport,
+                             uint16_t sport, tcp_accept_cb on_accept,
+                             tcp_recv_cb on_recv, tcp_close_cb on_close,
+                             void *user);
 
 /* Queue `len` bytes for reliable, ordered delivery. Returns the number of
  * bytes accepted (may be less than len if the send buffer is full). */

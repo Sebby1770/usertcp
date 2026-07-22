@@ -13,8 +13,8 @@
  * scaling and timestamps, and the full close sequence including TIME_WAIT.
  *
  * It is still a learning implementation — there is no SACK-based loss
- * recovery (blocks are advertised and parsed but retransmission is NewReno,
- * not RFC 6675), no active open, and no urgent-pointer handling. */
+ * recovery (blocks are advertised and parsed, but retransmission is NewReno,
+ * not RFC 6675) and no urgent-pointer handling. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -75,11 +75,18 @@ static uint32_t flight_size(const struct tcp_conn *c) {
     return c->snd_nxt - c->snd_una;
 }
 
+/* Move the send pointer, keeping the high-water mark up to date. */
+static void snd_advance(struct tcp_conn *c, uint32_t nxt) {
+    c->snd_nxt = nxt;
+    if (seq_gt(nxt, c->snd_max))
+        c->snd_max = nxt;
+}
+
 static void tcp_notify_close(struct tcp_conn *c) {
     if (c->accepted && !c->closed_notified) {
         c->closed_notified = 1;
-        if (c->listener && c->listener->on_close)
-            c->listener->on_close(c, c->user);
+        if (c->on_close)
+            c->on_close(c, c->user);
     }
 }
 
@@ -149,14 +156,22 @@ static size_t build_options(struct tcp_conn *c, uint8_t flags, uint8_t *out,
 
 /* ---- segment emission ------------------------------------------------ */
 
-static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
-                       const uint8_t *data, size_t dlen) {
+/* Emit one segment. Returns the number of PAYLOAD bytes actually sent, which
+ * can be less than requested because the option block eats into the segment's
+ * budget. Callers must advance snd_nxt by the return value, never by what
+ * they asked for — getting that wrong leaves a hole in the sequence space on
+ * every segment and turns a perfect link into one that looks lossy. */
+static size_t tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
+                         const uint8_t *data, size_t dlen) {
     uint8_t seg[sizeof(struct tcp_hdr) + TCP_MAX_OPT_LEN + TCP_MSS];
 
     uint8_t opts[TCP_MAX_OPT_LEN];
     size_t  olen = build_options(c, flags, opts, sizeof(opts));
 
-    size_t max_payload = TCP_MSS - olen;
+    size_t budget = eff_mss(c);
+    if (budget > TCP_MSS)
+        budget = TCP_MSS;
+    size_t max_payload = budget > olen ? budget - olen : 0;
     if (dlen > max_payload)
         dlen = max_payload;
 
@@ -203,6 +218,7 @@ static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
 
     stack_send_ip(c->stack, c->remote_ip, IP_PROTO_TCP, seg,
                   sizeof(*t) + olen + dlen);
+    return dlen;
 }
 
 /* Stateless reset for a segment with no matching connection. */
@@ -347,7 +363,14 @@ static void tcp_send_pending(struct tcp_conn *c) {
 
         if (c->state == TCP_SYN_RCVD && p == c->iss) {
             tcp_output(c, c->iss, TCP_SYN | TCP_ACK, NULL, 0);
-            c->snd_nxt = c->iss + 1;
+            snd_advance(c, c->iss + 1);
+            rto_arm(c);
+            continue;
+        }
+
+        if (c->state == TCP_SYN_SENT && p == c->iss) {
+            tcp_output(c, c->iss, TCP_SYN, NULL, 0);
+            snd_advance(c, c->iss + 1);
             rto_arm(c);
             continue;
         }
@@ -375,15 +398,21 @@ static void tcp_send_pending(struct tcp_conn *c) {
                 break;
 
             /* Nagle (RFC 896): while data is already unacknowledged, hold a
-             * runt segment back so a stream of small writes coalesces. A
-             * queued FIN or a full-sized segment always goes out. */
-            int outstanding = seq_gt(c->snd_una, c->snd_data_seq) ||
-                              seq_lt(c->snd_data_seq, c->snd_nxt);
-            if (chunk < mss && chunk < avail && outstanding && !c->fin_queued)
+             * runt segment back so a stream of small writes coalesces into
+             * one. This must only apply when the runt is all the data we
+             * have — `chunk < avail` means the *window* is what limited us,
+             * and refusing to send then would deadlock until the RTO fired,
+             * because nothing else would wake the sender up. A queued FIN
+             * always flushes. */
+            if (chunk < mss && chunk == avail && flight_size(c) > 0 &&
+                !c->fin_queued)
                 break;
 
-            tcp_output(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off, chunk);
-            c->snd_nxt = p + (uint32_t)chunk;
+            size_t sent = tcp_output(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off,
+                                     chunk);
+            if (sent == 0)
+                break; /* options left no room; nothing would progress */
+            snd_advance(c, p + (uint32_t)sent);
             if (!c->rtt_timing) {
                 c->rtt_timing = 1;
                 c->rtt_seq = c->snd_nxt;
@@ -401,7 +430,7 @@ static void tcp_send_pending(struct tcp_conn *c) {
             c->fin_seq = p;
             c->fin_sent = 1;
             tcp_output(c, p, TCP_ACK | TCP_FIN, NULL, 0);
-            c->snd_nxt = p + 1;
+            snd_advance(c, p + 1);
             rto_arm(c);
             continue;
         }
@@ -452,6 +481,44 @@ int tcp_listen(struct stack *s, uint16_t port, tcp_accept_cb on_accept,
         }
     }
     return -1;
+}
+
+struct tcp_conn *tcp_connect(struct stack *s, uint32_t dst_ip, uint16_t dport,
+                             uint16_t sport, tcp_accept_cb on_accept,
+                             tcp_recv_cb on_recv, tcp_close_cb on_close,
+                             void *user) {
+    struct tcp_conn *c = conn_alloc(s);
+    if (!c)
+        return NULL;
+
+    c->local_ip = s->local_ip;
+    c->remote_ip = dst_ip;
+    c->local_port = sport;
+    c->remote_port = dport;
+    c->state = TCP_SYN_SENT;
+    c->iss = gen_isn(s, sport, dport);
+    c->snd_una = c->iss;
+    c->snd_nxt = c->iss;
+    c->snd_data_seq = c->iss + 1;
+    c->snd_mss = 536; /* until the SYN-ACK tells us otherwise */
+    c->snd_wnd = TCP_MSS;
+    c->rto_ms = RTO_INITIAL_MS;
+    reasm_reset(&c->reasm);
+
+    c->on_accept = on_accept;
+    c->on_recv = on_recv;
+    c->on_close = on_close;
+    c->cb_user = user;
+
+    /* Offer everything we support. Which of these survive is decided by the
+     * SYN-ACK: an option the peer does not echo is switched back off. */
+    c->wscale_ok = 1;
+    c->sack_ok = 1;
+    c->ts_ok = 1;
+
+    cc_init(c);
+    tcp_send_pending(c); /* emits the SYN */
+    return c;
 }
 
 ssize_t tcp_send(struct tcp_conn *c, const void *data, size_t len) {
@@ -510,10 +577,10 @@ size_t tcp_recv_available(const struct tcp_conn *c) {
 }
 
 void tcp_dump_stats(const struct stack *s, FILE *fp) {
-    static const char *names[] = {"CLOSED",    "LISTEN",    "SYN_RCVD",
-                                  "ESTAB",     "FIN_WAIT_1", "FIN_WAIT_2",
-                                  "CLOSING",   "TIME_WAIT", "CLOSE_WAIT",
-                                  "LAST_ACK"};
+    static const char *names[] = {"CLOSED",     "LISTEN",     "SYN_SENT",
+                                  "SYN_RCVD",   "ESTAB",      "FIN_WAIT_1",
+                                  "FIN_WAIT_2", "CLOSING",    "TIME_WAIT",
+                                  "CLOSE_WAIT", "LAST_ACK"};
     fprintf(fp, "conns: rx=%llu tx=%llu retrans=%llu rst=%llu\n",
             (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
             (unsigned long long)s->retransmits, (unsigned long long)s->resets);
@@ -565,7 +632,7 @@ static void ack_update(struct tcp_conn *c, uint32_t ack, int *syn_acked,
  * stack (the echo server calls tcp_send from here) without the buffer moving
  * underneath it. */
 static void rcv_deliver_app(struct tcp_conn *c) {
-    if (!c->listener || !c->listener->on_recv)
+    if (!c->on_recv)
         return; /* pull-style app: leave it for tcp_recv() */
 
     while (c->used && c->rcvbuf_len > 0) {
@@ -574,7 +641,7 @@ static void rcv_deliver_app(struct tcp_conn *c) {
         memcpy(tmp, c->rcvbuf, n);
         memmove(c->rcvbuf, c->rcvbuf + n, c->rcvbuf_len - n);
         c->rcvbuf_len -= n;
-        c->listener->on_recv(c, tmp, n, c->user);
+        c->on_recv(c, tmp, n, c->user);
     }
 }
 
@@ -711,12 +778,53 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                             uint8_t flags, uint32_t wnd,
                             const struct tcp_options *opt, const uint8_t *data,
                             size_t dlen) {
-    /* RST: abort if it falls in the receive window. */
+    /* RST: abort if it falls in the receive window. In SYN_SENT there is no
+     * window yet, so the RST is only credible if it acknowledges our SYN
+     * (RFC 9293 §3.10.7.3) — otherwise anyone could tear down the attempt. */
     if (flags & TCP_RST) {
-        if (seq == c->rcv_nxt || c->state == TCP_SYN_RCVD) {
+        int credible = (seq == c->rcv_nxt) || (c->state == TCP_SYN_RCVD) ||
+                       (c->state == TCP_SYN_SENT && (flags & TCP_ACK) &&
+                        ack == c->snd_nxt);
+        if (credible) {
             tcp_notify_close(c);
             tcp_free(c);
         }
+        return;
+    }
+
+    /* Active open: we are waiting for the SYN-ACK that completes our
+     * handshake. Until it arrives there is no receive window and no
+     * congestion state, so this is handled before the normal ACK path. */
+    if (c->state == TCP_SYN_SENT) {
+        if (!(flags & TCP_SYN) || !(flags & TCP_ACK))
+            return; /* a bare SYN would be a simultaneous open; not supported */
+        if (!seq_gt(ack, c->iss) || seq_gt(ack, c->snd_nxt))
+            return; /* acknowledges something we never sent */
+
+        c->irs = seq;
+        c->rcv_nxt = seq + 1;
+        c->snd_una = ack;
+        c->snd_wnd = wnd; /* still unscaled: this segment carries SYN */
+
+        /* An option survives only if the peer echoed it back. */
+        c->snd_mss = opt->has_mss ? opt->mss : 536;
+        c->wscale_ok = c->wscale_ok && opt->has_wscale;
+        if (c->wscale_ok)
+            c->snd_wscale = opt->wscale;
+        c->sack_ok = c->sack_ok && opt->sack_permitted;
+        c->ts_ok = c->ts_ok && opt->has_ts;
+        if (c->ts_ok)
+            c->ts_recent = opt->tsval;
+
+        cc_init(c);
+        c->state = TCP_ESTABLISHED;
+        c->accepted = 1;
+        rto_stop(c);
+        tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0);
+        if (c->on_accept)
+            c->on_accept(c, c->cb_user);
+        if (c->used)
+            tcp_send_pending(c);
         return;
     }
 
@@ -739,7 +847,7 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
     }
 
     if (flags & TCP_ACK) {
-        if (seq_gt(ack, c->snd_nxt)) {
+        if (seq_gt(ack, c->snd_max)) {
             /* Acks data we never sent: re-ACK and drop. */
             tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0);
             return;
@@ -783,8 +891,14 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
             int advanced = seq_gt(ack, c->snd_una);
             uint32_t acked_bytes = advanced ? ack - c->snd_una : 0;
 
-            if (advanced)
+            if (advanced) {
                 ack_update(c, ack, &syn_acked, &fin_acked);
+                /* If an RTO rewound snd_nxt and the peer then acknowledged
+                 * data beyond it, the rewind is obsolete — do not resend
+                 * what is already known to have arrived. */
+                if (seq_lt(c->snd_nxt, c->snd_una))
+                    c->snd_nxt = c->snd_una;
+            }
 
             uint32_t old_wnd = c->snd_wnd;
             c->snd_wnd = wnd;
@@ -830,8 +944,8 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
             if (syn_acked && c->state == TCP_SYN_RCVD) {
                 c->state = TCP_ESTABLISHED;
                 c->accepted = 1;
-                if (c->listener && c->listener->on_accept)
-                    c->listener->on_accept(c, c->listener->user);
+                if (c->on_accept)
+                    c->on_accept(c, c->cb_user);
             }
             if (fin_acked) {
                 switch (c->state) {
@@ -920,6 +1034,10 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
         c->local_port = dport;
         c->remote_port = sport;
         c->listener = l;
+        c->on_accept = l->on_accept;
+        c->on_recv = l->on_recv;
+        c->on_close = l->on_close;
+        c->cb_user = l->user;
         c->state = TCP_SYN_RCVD;
         c->irs = seq;
         c->rcv_nxt = seq + 1;
