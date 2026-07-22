@@ -39,7 +39,23 @@ void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,
     size_t total = sizeof(*ip) + len;
     s->tx_packets++;
     s->tx_bytes += total;
+    if (s->pcap_on)
+        pcap_write(&s->pcap, s->now_ms, pkt, total);
     s->output(s->output_user, pkt, total);
+}
+
+int stack_pcap_start(struct stack *s, const char *path) {
+    if (pcap_open(&s->pcap, path) != 0)
+        return -1;
+    s->pcap_on = 1;
+    return 0;
+}
+
+void stack_pcap_stop(struct stack *s) {
+    if (s->pcap_on) {
+        pcap_close(&s->pcap);
+        s->pcap_on = 0;
+    }
 }
 
 /* ---- ICMP ----------------------------------------------------------- */
@@ -127,6 +143,8 @@ static void handle_udp(struct stack *s, uint32_t src, uint32_t dst,
 void stack_input(struct stack *s, const uint8_t *pkt, size_t len) {
     s->rx_packets++;
     s->rx_bytes += len;
+    if (s->pcap_on)
+        pcap_write(&s->pcap, s->now_ms, pkt, len);
 
     if (len < sizeof(struct ipv4_hdr))
         return;

@@ -301,7 +301,9 @@ int main(void) {
     g_local = inet_addr("10.0.0.2");
     g_peer = inet_addr("10.0.0.1");
 
-    struct stack s;
+    /* Static: the stack object carries per-connection buffers and is far
+     * larger than the default thread stack will hold. */
+    static struct stack s;
     stack_init(&s, g_local, cap_output, NULL);
     stack_tick(&s, 1000); /* establish a clock base */
     apps_register(&s);
