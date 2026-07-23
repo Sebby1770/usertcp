@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "pcap.h"
 #include "tcp.h"
 
 /* Emit one fully-formed IPv4 packet. */
@@ -45,7 +46,17 @@ struct stack {
     uint64_t rx_packets, tx_packets;
     uint64_t rx_bytes, tx_bytes;
     uint64_t retransmits, resets;
+
+    /* Optional packet capture. Every packet in and out is written here when
+     * enabled, giving a Wireshark-readable trace of what the stack actually
+     * put on the wire — an independent second opinion on your own code. */
+    struct pcap_writer pcap;
+    int                pcap_on;
 };
+
+/* Start writing a .pcap of every packet to `path`. Returns 0 on success. */
+int stack_pcap_start(struct stack *s, const char *path);
+void stack_pcap_stop(struct stack *s);
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
                 void *user);

@@ -19,3 +19,4 @@
 # packet captures
 *.pcap
 *.pcapng
+*.pcap

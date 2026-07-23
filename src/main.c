@@ -61,9 +61,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct stack stack;
+    /* Static, not automatic: with per-connection send, receive and
+     * reassembly buffers the stack object is several megabytes, which is
+     * more than the default thread stack will hold. */
+    static struct stack stack;
     stack_init(&stack, inet_addr(STACK_IP), tun_output, NULL);
     apps_register(&stack);
+
+    /* Optional capture: USERTCP_PCAP=/tmp/usertcp.pcap ./usertcp */
+    const char *cap = getenv("USERTCP_PCAP");
+    if (cap && *cap) {
+        if (stack_pcap_start(&stack, cap) == 0)
+            fprintf(stderr, "capturing to %s (open it in Wireshark)\n", cap);
+        else
+            fprintf(stderr, "could not open %s for capture\n", cap);
+    }
 
     fprintf(stderr, "usertcp up on %s as %s (fd=%d)\n", ifname, STACK_IP,
             g_tun_fd);
