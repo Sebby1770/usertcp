@@ -13,17 +13,28 @@ adds the tests + debugging workflow that proves it works.
 - ✅ **M3** TCP three-way handshake
 - ✅ **M4** TCP data transfer (reliable, RTO per RFC 6298, Karn's algorithm)
 - ✅ **M5** TCP teardown (FIN dance, TIME_WAIT)
-- 🟡 **M6** Sliding window — send-side window is implemented; receive-side
-  reassembly + window-scaling option still to do
-- ⏳ **M7** Congestion control (Reno) ← next
-- ✅ **M8** Multi-connection demux by 4-tuple (callback API; sockets-style
-  `accept()` still to do)
+- ✅ **M6** Sliding window — out-of-order reassembly, a real receive buffer
+  with flow control, window scaling (RFC 7323), timestamps + PAWS, SACK
+  advertisement, zero-window persist probing, delayed ACKs
+- ✅ **M7** Congestion control — RFC 5681 slow start / congestion avoidance,
+  IW10 (RFC 6928), fast retransmit, NewReno fast recovery (RFC 6582).
+  SACK-based recovery (RFC 6675) is **not** done: blocks are advertised and
+  parsed, but retransmission is NewReno.
+- ✅ **M8** Multi-connection demux by 4-tuple, active open (`tcp_connect`),
+  and a sockets-style pull API (`tcp_accept` / `tcp_recv`) alongside the
+  callback API
 - ✅ **M9** HTTP/1.0 server (`GET` → static page)
-- ⏳ **M10** TLS → HTTPS
-- ⏳ **M11** Observability (pcap-out, structured tracing)
+- ⏳ **M10** TLS → HTTPS — not started
+- ✅ **M11** Observability — pcap capture (opens in Wireshark), leveled
+  tracing (`USERTCP_TRACE`), per-connection stats dump
 
 The protocol core is unit-tested on the host with no TUN and no root
-(`make test`).
+(`make test`): packet- and module-level checks in `tests/test_stack.c`, and
+two stacks run against each other over a seeded lossy link in
+`tests/test_sim.c`. Both are clean under `-fsanitize=address,undefined`.
+
+Everything except M10 (TLS) is now implemented. The one honest asterisk
+within the completed milestones is SACK-based loss recovery, noted under M7.
 
 ## Upfront decisions
 

@@ -7,17 +7,82 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Build
         run: make
 
-      - name: Run protocol tests
+      - name: Run protocol + simulator tests
         run: make test
 
-      - name: Build with sanitizers
+      - name: Warnings are errors
+        run: |
+          make clean
+          make test CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Werror -O2 -g"
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test under ASan + UBSan
         run: |
           make clean
           make test CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
+
+  pcap-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tcpdump
+        run: sudo apt-get update && sudo apt-get install -y tcpdump
+
+      - name: Generate a capture and prove tcpdump can read it
+        run: |
+          make
+          # Drive a handshake through the stack with capture enabled, then
+          # confirm an independent dissector parses the file we wrote.
+          cat > /tmp/pcapgen.c <<'EOF'
+          #include <string.h>
+          #include "src/net.h"
+          #include "src/stack.h"
+          #include "src/tcp.h"
+          static struct stack st[2]; static uint32_t ip[2], now;
+          struct ep { int i; }; static struct ep e[2] = {{0},{1}};
+          static void out(void *u, const uint8_t *p, size_t n) {
+              struct ep *x = u; stack_input(&st[1 - x->i], p, n);
+          }
+          static void rc(struct tcp_conn *c, const uint8_t *d, size_t n, void *u) {
+              (void)c; (void)d; (void)n; (void)u;
+          }
+          static void ac(struct tcp_conn *c, void *u) { (void)u; c->user = 0; }
+          int main(void) {
+              ip[0] = inet_addr("10.0.0.1"); ip[1] = inet_addr("10.0.0.2");
+              stack_init(&st[0], ip[0], out, &e[0]);
+              stack_init(&st[1], ip[1], out, &e[1]);
+              stack_pcap_start(&st[0], "/tmp/ci.pcap");
+              tcp_listen(&st[1], 9000, ac, rc, 0, 0);
+              struct tcp_conn *cc =
+                  tcp_connect(&st[0], ip[1], 9000, 40000, 0, 0, 0, 0);
+              for (int t = 0; t < 200; t++) {
+                  now++; stack_tick(&st[0], now); stack_tick(&st[1], now);
+                  if (t == 100 && cc->used) tcp_close(cc);
+              }
+              stack_pcap_stop(&st[0]);
+              return 0;
+          }
+          EOF
+          cc -std=c11 -I. -o /tmp/pcapgen /tmp/pcapgen.c \
+             src/net.c src/stack.c src/tcp.c src/tcpopt.c \
+             src/reasm.c src/pcap.c src/trace.c
+          /tmp/pcapgen
+          tcpdump -nr /tmp/ci.pcap
+          # A capture with our option set must be readable and non-empty.
+          tcpdump -nr /tmp/ci.pcap | grep -q "wscale"
