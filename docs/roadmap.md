@@ -15,12 +15,15 @@ adds the tests + debugging workflow that proves it works.
 - ✅ **M5** TCP teardown (FIN dance, TIME_WAIT)
 - 🟡 **M6** Sliding window — send-side window is implemented; receive-side
   reassembly + window-scaling option still to do
-- ⏳ **M7** Congestion control (Reno) ← next
+- ✅ **M7** Congestion control (Reno) — IW10, slow start, congestion
+  avoidance, fast retransmit/recovery, RTO → slow start (RFC 5681)
 - ✅ **M8** Multi-connection demux by 4-tuple (callback API; sockets-style
   `accept()` still to do)
 - ✅ **M9** HTTP/1.0 server (`GET` → static page)
 - ⏳ **M10** TLS → HTTPS
-- ⏳ **M11** Observability (pcap-out, structured tracing)
+- 🟡 **M11** Observability — partial: `stack_dump`, global + per-conn
+  counters, `GET /_admin/connections`, optional pcap writer, `--verbose`;
+  structured tracing / histograms still open
 
 The protocol core is unit-tested on the host with no TUN and no root
 (`make test`).

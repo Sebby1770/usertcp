@@ -1,5 +1,6 @@
 #include "stack.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "net.h"
@@ -13,6 +14,68 @@ void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
     /* Seed for ISN selection; mixed with time and the 4-tuple per RFC 6528
      * spirit (not cryptographic — this is a learning stack). */
     s->isn_base = local_ip * 2654435761u;
+}
+
+/* Print dotted-quad from a network-order IPv4 address. */
+static void fmt_ip(char *buf, size_t n, uint32_t ip_nbo) {
+    uint32_t h = ntohl(ip_nbo);
+    snprintf(buf, n, "%u.%u.%u.%u", (h >> 24) & 0xff, (h >> 16) & 0xff,
+             (h >> 8) & 0xff, h & 0xff);
+}
+
+void stack_dump(struct stack *s, FILE *out) {
+    if (!out)
+        return;
+
+    fprintf(out, "usertcp stack dump\n");
+    fprintf(out, "------------------\n");
+    fprintf(out,
+            "rx_packets=%llu tx_packets=%llu rx_bytes=%llu tx_bytes=%llu\n",
+            (unsigned long long)s->rx_packets,
+            (unsigned long long)s->tx_packets,
+            (unsigned long long)s->rx_bytes,
+            (unsigned long long)s->tx_bytes);
+    fprintf(out,
+            "retransmits=%llu resets=%llu dup_acks=%llu fast_retransmits=%llu "
+            "rto_events=%llu\n",
+            (unsigned long long)s->retransmits,
+            (unsigned long long)s->resets,
+            (unsigned long long)s->dup_acks,
+            (unsigned long long)s->fast_retransmits,
+            (unsigned long long)s->rto_events);
+    fprintf(out, "now_ms=%u\n\n", s->now_ms);
+
+    int nconn = 0;
+    for (int i = 0; i < TCP_MAX_CONNS; i++) {
+        struct tcp_conn *c = &s->conns[i];
+        if (!c->used)
+            continue;
+        nconn++;
+        char lip[16], rip[16];
+        fmt_ip(lip, sizeof(lip), c->local_ip);
+        fmt_ip(rip, sizeof(rip), c->remote_ip);
+        fprintf(out, "conn[%d] %s:%u -> %s:%u  state=%s\n", i, lip,
+                c->local_port, rip, c->remote_port, tcp_state_name(c->state));
+        fprintf(out, "  snd_una=%u snd_nxt=%u rcv_nxt=%u snd_wnd=%u\n",
+                c->snd_una, c->snd_nxt, c->rcv_nxt, c->snd_wnd);
+        fprintf(out,
+                "  cwnd=%u ssthresh=%u dup_acks=%d in_fr=%d recover=%u "
+                "max_cwnd=%u\n",
+                c->cwnd, c->ssthresh, c->dup_acks, c->in_fast_recovery,
+                c->recover, c->max_cwnd_seen);
+        fprintf(out, "  rto_ms=%u rto_running=%d srtt=%d rttvar=%d\n", c->rto_ms,
+                c->rto_running, c->srtt_ms, c->rttvar_ms);
+        fprintf(out,
+                "  bytes_sent=%llu bytes_acked=%llu segs_sent=%llu "
+                "segs_rexmit=%llu\n",
+                (unsigned long long)c->bytes_sent,
+                (unsigned long long)c->bytes_acked,
+                (unsigned long long)c->segs_sent,
+                (unsigned long long)c->segs_rexmit);
+    }
+    if (nconn == 0)
+        fprintf(out, "(no active connections)\n");
+    fprintf(out, "\n%d active connection(s)\n", nconn);
 }
 
 void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,

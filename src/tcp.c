@@ -1,5 +1,6 @@
 #include "tcp.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "net.h"
@@ -8,9 +9,18 @@
 /* A from-scratch TCP implementation covering the connection lifecycle:
  * passive open (3-way handshake), reliable in-order data transfer with a
  * sliding send window and Go-Back-N retransmission, RFC 6298 RTO
- * estimation, and the full close sequence including TIME_WAIT. It is a
- * learning implementation: in-order receive only (no reassembly queue),
- * no congestion control, no options beyond the implicit 536/1400 MSS. */
+ * estimation, and the full close sequence including TIME_WAIT.
+ *
+ * Congestion control is TCP Reno (RFC 5681 / RFC 6582 recovery point):
+ *   - IW = 10·MSS (RFC 6928)
+ *   - Slow start: each new ACK → cwnd += MSS (while cwnd < ssthresh)
+ *   - Congestion avoidance: cwnd += max(1, MSS·MSS/cwnd) per new ACK
+ *   - 3 dup ACKs → fast retransmit + fast recovery (inflate on further dups)
+ *   - RTO → ssthresh = max(flight/2, 2·MSS), cwnd = MSS, back to slow start
+ * Effective send window is min(cwnd, peer rwnd).
+ *
+ * Learning limits: in-order receive only (no reassembly queue), no SACK,
+ * no window scaling, no options beyond the implicit 1400 MSS. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -18,7 +28,58 @@
 #define RTO_MAX_MS     60000u
 #define RTO_INITIAL_MS 1000u
 
+/* Cap cwnd so a single connection cannot grow without bound. */
+#define CWND_CAP (16u * 1024u * 1024u)
+
 /* ---- helpers -------------------------------------------------------- */
+
+static uint32_t u32_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static uint32_t u32_max(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
+const char *tcp_state_name(enum tcp_state st) {
+    switch (st) {
+    case TCP_CLOSED:      return "CLOSED";
+    case TCP_LISTEN:      return "LISTEN";
+    case TCP_SYN_RCVD:    return "SYN_RCVD";
+    case TCP_ESTABLISHED: return "ESTABLISHED";
+    case TCP_FIN_WAIT_1:  return "FIN_WAIT_1";
+    case TCP_FIN_WAIT_2:  return "FIN_WAIT_2";
+    case TCP_CLOSING:     return "CLOSING";
+    case TCP_TIME_WAIT:   return "TIME_WAIT";
+    case TCP_CLOSE_WAIT:  return "CLOSE_WAIT";
+    case TCP_LAST_ACK:    return "LAST_ACK";
+    default:              return "?";
+    }
+}
+
+static void tcp_set_state(struct tcp_conn *c, enum tcp_state st) {
+    if (c->stack && c->stack->verbose && c->state != st) {
+        fprintf(stderr, "tcp %u:%u->%u:%u state %s -> %s\n",
+                ntohl(c->local_ip) & 0xff, c->local_port,
+                ntohl(c->remote_ip) & 0xff, c->remote_port,
+                tcp_state_name(c->state), tcp_state_name(st));
+    }
+    c->state = st;
+}
+
+static void tcp_set_cwnd(struct tcp_conn *c, uint32_t new_cwnd, const char *why) {
+    if (new_cwnd < TCP_MSS)
+        new_cwnd = TCP_MSS;
+    if (new_cwnd > CWND_CAP)
+        new_cwnd = CWND_CAP;
+    if (c->stack && c->stack->verbose && c->cwnd != new_cwnd) {
+        fprintf(stderr, "tcp %u:%u cwnd %u -> %u (%s) ssthresh=%u\n",
+                ntohl(c->local_ip) & 0xff, c->local_port, c->cwnd, new_cwnd,
+                why ? why : "", c->ssthresh);
+    }
+    c->cwnd = new_cwnd;
+    if (c->cwnd > c->max_cwnd_seen)
+        c->max_cwnd_seen = c->cwnd;
+}
+
+static uint32_t flight_bytes(const struct tcp_conn *c) {
+    return c->snd_nxt - c->snd_una;
+}
 
 static struct tcp_conn *conn_find(struct stack *s, uint32_t remote_ip,
                                   uint16_t remote_port, uint16_t local_port) {
@@ -40,6 +101,15 @@ static struct tcp_conn *conn_alloc(struct stack *s) {
             return &s->conns[i];
         }
     return NULL;
+}
+
+static void cc_init(struct tcp_conn *c) {
+    c->cwnd = TCP_IW;
+    c->ssthresh = TCP_INITIAL_SSTHRESH;
+    c->dup_acks = 0;
+    c->in_fast_recovery = 0;
+    c->recover = 0;
+    c->max_cwnd_seen = c->cwnd;
 }
 
 static struct tcp_listener *listener_find(struct stack *s, uint16_t port) {
@@ -71,7 +141,7 @@ static void tcp_free(struct tcp_conn *c) {
 /* ---- segment emission ----------------------------------------------- */
 
 static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
-                       const uint8_t *data, size_t dlen) {
+                       const uint8_t *data, size_t dlen, int is_rexmit) {
     uint8_t seg[sizeof(struct tcp_hdr) + TCP_MSS];
     if (dlen > TCP_MSS)
         dlen = TCP_MSS;
@@ -93,6 +163,12 @@ static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
     uint16_t cs = l4_checksum(c->local_ip, c->remote_ip, IP_PROTO_TCP, seg,
                               sizeof(*t) + dlen);
     t->checksum = htons(cs == 0 ? 0xffff : cs);
+
+    c->segs_sent++;
+    if (dlen)
+        c->bytes_sent += dlen;
+    if (is_rexmit)
+        c->segs_rexmit++;
 
     stack_send_ip(c->stack, c->remote_ip, IP_PROTO_TCP, seg,
                   sizeof(*t) + dlen);
@@ -169,16 +245,27 @@ static void rtt_sample(struct tcp_conn *c, uint32_t now_ms) {
 
 /* Emit every segment the window now permits: a pending SYN-ACK, buffered
  * data in MSS chunks, then a queued FIN. Also used for retransmission —
- * the caller rewinds snd_nxt to snd_una and calls back in. */
+ * the caller rewinds snd_nxt to snd_una and calls back in. Flight is
+ * limited by min(cwnd, peer rwnd) once past the handshake. */
 static void tcp_send_pending(struct tcp_conn *c) {
     for (;;) {
         uint32_t p = c->snd_nxt;
-        uint32_t window = c->snd_wnd ? c->snd_wnd : 1; /* 1 = zero-window probe */
-        uint32_t win_end = c->snd_una + window;
+        /* Peer rwnd; treat zero as a 1-byte probe opportunity. */
+        uint32_t rwnd = c->snd_wnd ? c->snd_wnd : 1;
+        /* During SYN_RCVD the SYN-ACK is not subject to cwnd (no data). */
+        uint32_t flight_limit;
+        if (c->state == TCP_SYN_RCVD && p == c->iss)
+            flight_limit = rwnd;
+        else
+            flight_limit = u32_min(c->cwnd ? c->cwnd : TCP_MSS, rwnd);
+        uint32_t win_end = c->snd_una + flight_limit;
 
         if (c->state == TCP_SYN_RCVD && p == c->iss) {
-            tcp_output(c, c->iss, TCP_SYN | TCP_ACK, NULL, 0);
+            int is_rexmit = seq_lt(p, c->snd_max);
+            tcp_output(c, c->iss, TCP_SYN | TCP_ACK, NULL, 0, is_rexmit);
             c->snd_nxt = c->iss + 1;
+            if (seq_gt(c->snd_nxt, c->snd_max))
+                c->snd_max = c->snd_nxt;
             rto_arm(c);
             continue;
         }
@@ -195,9 +282,13 @@ static void tcp_send_pending(struct tcp_conn *c) {
                 chunk = TCP_MSS;
             if (chunk == 0)
                 break;
-            tcp_output(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off, chunk);
+            int is_rexmit = seq_lt(p, c->snd_max);
+            tcp_output(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off, chunk,
+                       is_rexmit);
             c->snd_nxt = p + (uint32_t)chunk;
-            if (!c->rtt_timing) {
+            if (seq_gt(c->snd_nxt, c->snd_max))
+                c->snd_max = c->snd_nxt;
+            if (!c->rtt_timing && !is_rexmit) {
                 c->rtt_timing = 1;
                 c->rtt_seq = c->snd_nxt;
                 c->rtt_start_ms = c->stack->now_ms;
@@ -213,8 +304,11 @@ static void tcp_send_pending(struct tcp_conn *c) {
                 break;
             c->fin_seq = p;
             c->fin_sent = 1;
-            tcp_output(c, p, TCP_ACK | TCP_FIN, NULL, 0);
+            int is_rexmit = seq_lt(p, c->snd_max);
+            tcp_output(c, p, TCP_ACK | TCP_FIN, NULL, 0, is_rexmit);
             c->snd_nxt = p + 1;
+            if (seq_gt(c->snd_nxt, c->snd_max))
+                c->snd_max = c->snd_nxt;
             rto_arm(c);
             continue;
         }
@@ -260,10 +354,75 @@ void tcp_close(struct tcp_conn *c) {
         return;
     c->fin_queued = 1;
     if (c->state == TCP_ESTABLISHED)
-        c->state = TCP_FIN_WAIT_1;
+        tcp_set_state(c, TCP_FIN_WAIT_1);
     else if (c->state == TCP_CLOSE_WAIT)
-        c->state = TCP_LAST_ACK;
+        tcp_set_state(c, TCP_LAST_ACK);
     tcp_send_pending(c);
+}
+
+/* ---- congestion control on ACK -------------------------------------- */
+
+static void cc_on_new_ack(struct tcp_conn *c, uint32_t ack) {
+    if (c->in_fast_recovery) {
+        /* NewReno-style exit: leave recovery once ACK covers recover. */
+        if (seq_ge(ack, c->recover)) {
+            c->in_fast_recovery = 0;
+            tcp_set_cwnd(c, c->ssthresh, "exit-recovery");
+        }
+        /* Partial ACK: stay in recovery; deflate and retransmit next. */
+        else {
+            /* RFC 6582: partial ACK removes the retransmitted segment from
+             * flight; retransmit the first unacked segment. */
+            c->snd_nxt = c->snd_una;
+            tcp_send_pending(c);
+        }
+    } else if (c->cwnd < c->ssthresh) {
+        /* Slow start: open by one MSS per new ACK. */
+        tcp_set_cwnd(c, c->cwnd + TCP_MSS, "slow-start");
+    } else {
+        /* Congestion avoidance: roughly +1 MSS per RTT. */
+        uint32_t inc = (TCP_MSS * TCP_MSS) / (c->cwnd ? c->cwnd : TCP_MSS);
+        if (inc < 1)
+            inc = 1;
+        tcp_set_cwnd(c, c->cwnd + inc, "cong-avoid");
+    }
+    c->dup_acks = 0;
+}
+
+static void cc_on_dup_ack(struct tcp_conn *c) {
+    c->dup_acks++;
+    c->stack->dup_acks++;
+
+    if (c->dup_acks == 3 && !c->in_fast_recovery) {
+        /* Fast retransmit + enter fast recovery (RFC 5681 §3.2). */
+        uint32_t flight = flight_bytes(c);
+        c->ssthresh = u32_max(flight / 2, 2u * TCP_MSS);
+        tcp_set_cwnd(c, c->ssthresh + 3u * TCP_MSS, "fast-rexmit");
+        c->in_fast_recovery = 1;
+        c->recover = c->snd_nxt;
+        c->rtt_timing = 0; /* Karn: do not sample RTT from a rexmit */
+        c->snd_nxt = c->snd_una;
+        c->stack->fast_retransmits++;
+        c->stack->retransmits++;
+        /* Do not double RTO; re-arm after the retransmit. */
+        tcp_send_pending(c);
+        return;
+    }
+
+    if (c->dup_acks > 3 && c->in_fast_recovery) {
+        /* Reno inflate: each extra dup ACK implies a segment left the net. */
+        tcp_set_cwnd(c, c->cwnd + TCP_MSS, "inflate");
+        tcp_send_pending(c);
+    }
+}
+
+static void cc_on_rto(struct tcp_conn *c) {
+    uint32_t flight = flight_bytes(c);
+    c->ssthresh = u32_max(flight / 2, 2u * TCP_MSS);
+    tcp_set_cwnd(c, TCP_MSS, "rto");
+    c->dup_acks = 0;
+    c->in_fast_recovery = 0;
+    c->stack->rto_events++;
 }
 
 /* ---- receive path --------------------------------------------------- */
@@ -284,6 +443,7 @@ static void ack_update(struct tcp_conn *c, uint32_t ack, int *syn_acked,
         memmove(c->sndbuf, c->sndbuf + popped, c->sndbuf_len - popped);
         c->sndbuf_len -= popped;
         c->snd_data_seq += popped;
+        c->bytes_acked += popped;
     }
     c->snd_una = ack;
 }
@@ -297,7 +457,7 @@ static void deliver_segment(struct tcp_conn *c, uint8_t flags, uint32_t seq,
 
     if (seq != c->rcv_nxt) {
         /* Out of order or already seen: re-ACK to nudge the peer. */
-        tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0);
+        tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
         return;
     }
 
@@ -314,17 +474,17 @@ static void deliver_segment(struct tcp_conn *c, uint8_t flags, uint32_t seq,
         got_something = 1;
         switch (c->state) {
         case TCP_ESTABLISHED:
-            c->state = TCP_CLOSE_WAIT;
-            tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0);
+            tcp_set_state(c, TCP_CLOSE_WAIT);
+            tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
             tcp_notify_close(c);
             tcp_close(c); /* nothing more to send: FIN back immediately */
             return;
         case TCP_FIN_WAIT_1:
             /* Simultaneous close: our FIN is still unacked. */
-            c->state = TCP_CLOSING;
+            tcp_set_state(c, TCP_CLOSING);
             break;
         case TCP_FIN_WAIT_2:
-            c->state = TCP_TIME_WAIT;
+            tcp_set_state(c, TCP_TIME_WAIT);
             c->timewait_deadline_ms = c->stack->now_ms + TCP_TIME_WAIT_MS;
             tcp_notify_close(c);
             break;
@@ -334,7 +494,7 @@ static void deliver_segment(struct tcp_conn *c, uint8_t flags, uint32_t seq,
     }
 
     if (got_something)
-        tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0); /* ACK new data/FIN */
+        tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0); /* ACK new data/FIN */
 }
 
 static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
@@ -359,7 +519,7 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
     if (flags & TCP_ACK) {
         if (seq_gt(ack, c->snd_nxt)) {
             /* Acks data we never sent: re-ACK and drop. */
-            tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0);
+            tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
             return;
         }
         if (seq_ge(ack, c->snd_una)) {
@@ -379,20 +539,37 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
             else if (advanced)
                 rto_arm(c); /* fresh data acked: restart timer */
 
-            /* State transitions driven by what just got acknowledged. */
+            /* State transitions driven by what just got acknowledged.
+             * Done before congestion control so the handshake ACK does
+             * not inflate cwnd (RFC 5681 grows only on data ACKs). */
             if (syn_acked && c->state == TCP_SYN_RCVD) {
-                c->state = TCP_ESTABLISHED;
+                tcp_set_state(c, TCP_ESTABLISHED);
                 c->accepted = 1;
                 if (c->listener && c->listener->on_accept)
                     c->listener->on_accept(c, c->listener->user);
             }
+
+            /* Congestion control: new ACKs after the handshake, and
+             * duplicate ACKs while data is in flight. */
+            if (advanced) {
+                if (c->state != TCP_SYN_RCVD && !syn_acked)
+                    cc_on_new_ack(c, ack);
+                else
+                    c->dup_acks = 0;
+            } else if (c->state == TCP_ESTABLISHED ||
+                       c->state == TCP_FIN_WAIT_1 ||
+                       c->state == TCP_CLOSE_WAIT) {
+                /* Duplicate ACK: same ack number, data still in flight. */
+                if (c->snd_una != c->snd_nxt)
+                    cc_on_dup_ack(c);
+            }
             if (fin_acked) {
                 switch (c->state) {
                 case TCP_FIN_WAIT_1:
-                    c->state = TCP_FIN_WAIT_2;
+                    tcp_set_state(c, TCP_FIN_WAIT_2);
                     break;
                 case TCP_CLOSING:
-                    c->state = TCP_TIME_WAIT;
+                    tcp_set_state(c, TCP_TIME_WAIT);
                     c->timewait_deadline_ms =
                         c->stack->now_ms + TCP_TIME_WAIT_MS;
                     tcp_notify_close(c);
@@ -406,7 +583,7 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                 }
             }
         }
-        /* else: duplicate/old ACK — ignore (no fast retransmit here). */
+        /* else: old ACK (ack < snd_una) — ignore. */
     }
 
     deliver_segment(c, flags, seq, data, dlen);
@@ -469,9 +646,11 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
         c->iss = gen_isn(s, dport, sport);
         c->snd_una = c->iss;
         c->snd_nxt = c->iss;
+        c->snd_max = c->iss;
         c->snd_data_seq = c->iss + 1;
         c->snd_wnd = wnd;
         c->rto_ms = RTO_INITIAL_MS;
+        cc_init(c);
         tcp_send_pending(c); /* emits SYN-ACK */
         return;
     }
@@ -495,8 +674,10 @@ void tcp_tick(struct stack *s, uint32_t now_ms) {
         }
 
         if (c->rto_running && (int32_t)(now_ms - c->rto_deadline_ms) >= 0) {
-            /* Retransmission timeout: back off, rewind, resend (Go-Back-N).
-             * Karn's algorithm: do not sample RTT from a retransmission. */
+            /* Retransmission timeout: congestion response, back off RTO,
+             * rewind, resend (Go-Back-N). Karn's algorithm: do not sample
+             * RTT from a retransmission. */
+            cc_on_rto(c);
             c->rto_ms = c->rto_ms * 2;
             if (c->rto_ms > RTO_MAX_MS)
                 c->rto_ms = RTO_MAX_MS;

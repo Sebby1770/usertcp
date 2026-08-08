@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 #include "tcp.h"
@@ -37,6 +38,8 @@ struct stack {
     uint32_t now_ms;   /* advanced by stack_tick */
     uint32_t isn_base; /* seed for initial sequence numbers */
 
+    int verbose; /* log TCP state / cwnd transitions to stderr */
+
     struct udp_listener udp_listeners[UDP_MAX_LISTENERS];
     struct tcp_listener tcp_listeners[TCP_MAX_LISTENERS];
     struct tcp_conn     conns[TCP_MAX_CONNS];
@@ -45,6 +48,7 @@ struct stack {
     uint64_t rx_packets, tx_packets;
     uint64_t rx_bytes, tx_bytes;
     uint64_t retransmits, resets;
+    uint64_t dup_acks, fast_retransmits, rto_events;
 };
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
@@ -60,6 +64,9 @@ void stack_tick(struct stack *s, uint32_t now_ms);
  * Used by the ICMP, UDP and TCP layers. */
 void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,
                    const void *payload, size_t len);
+
+/* Dump global counters and every active connection to `out` (text/plain). */
+void stack_dump(struct stack *s, FILE *out);
 
 /* Register a UDP listener. Returns 0 on success, -1 if the table is full. */
 int udp_listen(struct stack *s, uint16_t port, udp_recv_cb cb, void *user);

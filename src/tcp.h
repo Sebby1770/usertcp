@@ -35,6 +35,11 @@ enum tcp_state {
 #define TCP_MAX_CONNS    64
 #define TCP_MAX_LISTENERS 8
 
+/* Initial congestion window (RFC 6928 IW10). */
+#define TCP_IW           (10u * TCP_MSS)
+/* Initial slow-start threshold (large → stay in slow start until loss). */
+#define TCP_INITIAL_SSTHRESH 65535u
+
 /* 2*MSL TIME_WAIT. Real stacks use ~30-120s; shortened here so test and
  * demo cycles do not pile up dormant control blocks. */
 #define TCP_TIME_WAIT_MS 10000
@@ -73,6 +78,7 @@ struct tcp_conn {
     uint32_t snd_nxt; /* next sequence number to send          */
     uint32_t iss;     /* our initial send sequence number      */
     uint32_t snd_wnd; /* peer's advertised receive window      */
+    uint32_t snd_max; /* highest sequence number ever sent (rexmit stats) */
 
     /* Receive sequence space. */
     uint32_t rcv_nxt; /* next sequence number we expect        */
@@ -103,9 +109,25 @@ struct tcp_conn {
 
     uint32_t timewait_deadline_ms;
 
+    /* Congestion control — TCP Reno (RFC 5681). Flight is limited by
+     * min(cwnd, peer rwnd). Slow start / congestion avoidance on new ACKs;
+     * 3 dup ACKs → fast retransmit + fast recovery; RTO → slow start. */
+    uint32_t cwnd;             /* congestion window (bytes)              */
+    uint32_t ssthresh;         /* slow start threshold (bytes)           */
+    int      dup_acks;         /* consecutive duplicate ACK count        */
+    int      in_fast_recovery; /* currently in Reno fast recovery        */
+    uint32_t recover;          /* recovery point (snd_nxt at loss)       */
+
+    /* Per-connection observability. */
+    uint64_t bytes_sent, bytes_acked, segs_sent, segs_rexmit;
+    uint32_t max_cwnd_seen;
+
     struct tcp_listener *listener;
     void *user;
 };
+
+/* Human-readable name for a tcp_state value (never NULL). */
+const char *tcp_state_name(enum tcp_state st);
 
 /* Register a passive listener on `port`. Returns 0 on success, -1 if the
  * listener table is full. */
