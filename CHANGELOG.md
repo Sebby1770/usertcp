@@ -3,6 +3,41 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-08-09
+
+### Added
+- **Out-of-order receive reassembly** (M6 receive side): fixed per-conn
+  queue (`TCP_OOO_MAX=8`, `TCP_OOO_SEG=1460`). In-order segments deliver and
+  drain the queue; OOO within the window is buffered with an immediate
+  dup ACK; pure duplicates re-ACK; full queue drops. (`src/tcp.{c,h}`)
+- **Active open** (`tcp_connect`): allocate TCB, enter `TCP_SYN_SENT`, emit
+  SYN, arm RTO; on SYN-ACK → `ESTABLISHED` + final ACK + optional
+  `on_connected` callback. Ephemeral local ports from 49152 when
+  `local_port == 0`. SYN/SYN-ACK retransmit on RTO. (`src/tcp.{c,h}`)
+- **Delayed ACK** (optional): `stack->delayed_ack` (default **0** for test
+  compatibility). When enabled, pure data ACKs are held ~40 ms; OOO, FIN,
+  and piggybacked data still ACK immediately. `tcp_tick` flushes; counter
+  `delayed_acks`. CLI: `--delayed-ack`.
+- **JSON metrics**: `stack_metrics_json()` and HTTP
+  `GET /_admin/metrics` (also `/metrics`) → `application/json` counters +
+  brief per-conn stats. Hand-built with `snprintf` (no JSON library).
+  `GET /_admin/connections` text dump retained.
+
+### Changed
+- Per-conn app callbacks (`on_recv` / `on_close` / `on_connected`) live on
+  the TCB (copied from the listener on passive open, set by `tcp_connect`
+  on active open).
+- Sequence numbers for outbound segments are advanced *before* emit so
+  re-entrant input (two stacks bridged in-process) sees a consistent
+  sequence space.
+- README / roadmap: M6 receive done; active open under M8; metrics under
+  M11.
+
+### Tests
+- OOO gap fill, `tcp_connect` + crafted SYN-ACK, two-stack connect/echo
+  bridge, delayed ACK timer flush, metrics JSON + admin HTTP.
+- Host suite: 134 checks (was 72).
+
 ## [0.2.0] - 2026-08-08
 
 ### Added

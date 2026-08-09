@@ -37,13 +37,14 @@ void stack_dump(struct stack *s, FILE *out) {
             (unsigned long long)s->tx_bytes);
     fprintf(out,
             "retransmits=%llu resets=%llu dup_acks=%llu fast_retransmits=%llu "
-            "rto_events=%llu\n",
+            "rto_events=%llu delayed_acks=%llu\n",
             (unsigned long long)s->retransmits,
             (unsigned long long)s->resets,
             (unsigned long long)s->dup_acks,
             (unsigned long long)s->fast_retransmits,
-            (unsigned long long)s->rto_events);
-    fprintf(out, "now_ms=%u\n\n", s->now_ms);
+            (unsigned long long)s->rto_events,
+            (unsigned long long)s->delayed_acks);
+    fprintf(out, "now_ms=%u delayed_ack=%d\n\n", s->now_ms, s->delayed_ack);
 
     int nconn = 0;
     for (int i = 0; i < TCP_MAX_CONNS; i++) {
@@ -76,6 +77,69 @@ void stack_dump(struct stack *s, FILE *out) {
     if (nconn == 0)
         fprintf(out, "(no active connections)\n");
     fprintf(out, "\n%d active connection(s)\n", nconn);
+}
+
+size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
+    if (!buf || buflen < 64)
+        return 0;
+
+    /* Build the JSON in stages so a truncated write can be detected. */
+    int n = snprintf(
+        buf, buflen,
+        "{\"rx_packets\":%llu,\"tx_packets\":%llu,"
+        "\"rx_bytes\":%llu,\"tx_bytes\":%llu,"
+        "\"retransmits\":%llu,\"resets\":%llu,"
+        "\"dup_acks\":%llu,\"fast_retransmits\":%llu,"
+        "\"rto_events\":%llu,\"delayed_acks\":%llu,"
+        "\"delayed_ack\":%s,\"now_ms\":%u,\"connections\":[",
+        (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
+        (unsigned long long)s->rx_bytes, (unsigned long long)s->tx_bytes,
+        (unsigned long long)s->retransmits, (unsigned long long)s->resets,
+        (unsigned long long)s->dup_acks,
+        (unsigned long long)s->fast_retransmits,
+        (unsigned long long)s->rto_events,
+        (unsigned long long)s->delayed_acks,
+        s->delayed_ack ? "true" : "false", s->now_ms);
+    if (n < 0 || (size_t)n >= buflen)
+        return 0;
+
+    size_t off = (size_t)n;
+    int first = 1;
+    for (int i = 0; i < TCP_MAX_CONNS; i++) {
+        struct tcp_conn *c = &s->conns[i];
+        if (!c->used)
+            continue;
+
+        char lip[16], rip[16];
+        fmt_ip(lip, sizeof(lip), c->local_ip);
+        fmt_ip(rip, sizeof(rip), c->remote_ip);
+
+        n = snprintf(
+            buf + off, buflen - off,
+            "%s{\"local\":\"%s:%u\",\"remote\":\"%s:%u\","
+            "\"state\":\"%s\",\"snd_una\":%u,\"snd_nxt\":%u,"
+            "\"rcv_nxt\":%u,\"cwnd\":%u,\"ssthresh\":%u,"
+            "\"dup_acks\":%d,\"bytes_sent\":%llu,\"bytes_acked\":%llu,"
+            "\"segs_sent\":%llu,\"segs_rexmit\":%llu,\"max_cwnd\":%u}",
+            first ? "" : ",", lip, c->local_port, rip, c->remote_port,
+            tcp_state_name(c->state), c->snd_una, c->snd_nxt, c->rcv_nxt,
+            c->cwnd, c->ssthresh, c->dup_acks,
+            (unsigned long long)c->bytes_sent,
+            (unsigned long long)c->bytes_acked,
+            (unsigned long long)c->segs_sent,
+            (unsigned long long)c->segs_rexmit, c->max_cwnd_seen);
+        if (n < 0 || (size_t)n >= buflen - off)
+            return 0;
+        off += (size_t)n;
+        first = 0;
+    }
+
+    if (off + 2 >= buflen)
+        return 0;
+    buf[off++] = ']';
+    buf[off++] = '}';
+    buf[off] = '\0';
+    return off;
 }
 
 void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,

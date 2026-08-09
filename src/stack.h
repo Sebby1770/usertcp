@@ -38,7 +38,9 @@ struct stack {
     uint32_t now_ms;   /* advanced by stack_tick */
     uint32_t isn_base; /* seed for initial sequence numbers */
 
-    int verbose; /* log TCP state / cwnd transitions to stderr */
+    int verbose;     /* log TCP state / cwnd transitions to stderr */
+    int delayed_ack; /* 0 (default): ACK data immediately for test
+                      * compatibility; 1: hold ~40ms then flush */
 
     struct udp_listener udp_listeners[UDP_MAX_LISTENERS];
     struct tcp_listener tcp_listeners[TCP_MAX_LISTENERS];
@@ -49,6 +51,7 @@ struct stack {
     uint64_t rx_bytes, tx_bytes;
     uint64_t retransmits, resets;
     uint64_t dup_acks, fast_retransmits, rto_events;
+    uint64_t delayed_acks; /* pure ACKs flushed by the delayed-ACK timer */
 };
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
@@ -67,6 +70,11 @@ void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,
 
 /* Dump global counters and every active connection to `out` (text/plain). */
 void stack_dump(struct stack *s, FILE *out);
+
+/* Write a compact JSON metrics snapshot into `buf` (no external JSON lib).
+ * Returns bytes written excluding the trailing NUL, or 0 if `buflen` is too
+ * small. Safe for HTTP admin use. */
+size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen);
 
 /* Register a UDP listener. Returns 0 on success, -1 if the table is full. */
 int udp_listen(struct stack *s, uint16_t port, udp_recv_cb cb, void *user);

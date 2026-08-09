@@ -615,14 +615,420 @@ static void test_admin_http(struct stack *s) {
     CHECK(found, "admin endpoint returned a dump response");
 }
 
+/* ---- M6 OOO reassembly / M8 active open / delayed ACK / metrics ----- */
+
+#define APP_SINK_PORT 19999
+
+static uint8_t sink_buf[4096];
+static size_t  sink_len;
+static int     sink_recv_calls;
+
+static void sink_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
+                      void *user) {
+    (void)c;
+    (void)user;
+    sink_recv_calls++;
+    if (sink_len + len > sizeof(sink_buf))
+        len = sizeof(sink_buf) - sink_len;
+    memcpy(sink_buf + sink_len, data, len);
+    sink_len += len;
+}
+
+/* Handshake against an arbitrary listening port (not just echo). */
+static uint32_t do_handshake_port(struct stack *s, uint16_t cport,
+                                  uint16_t lport, uint32_t client_isn) {
+    uint8_t seg[64], pkt[128];
+    cap_reset();
+    size_t sl = build_tcp(client_isn, 0, TCP_SYN, cport, lport, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    if (idx < 0)
+        return 0;
+    struct tcp_hdr *sa = cap_tcp(idx);
+    if ((sa->flags & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK))
+        return 0;
+    uint32_t server_isn = ntohl(sa->seq);
+    cap_reset();
+    sl = build_tcp(client_isn + 1, server_isn + 1, TCP_ACK, cport, lport, NULL,
+                   0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    return server_isn;
+}
+
+static void test_ooo_reassembly(struct stack *s) {
+    printf("test_ooo_reassembly\n");
+    uint16_t cport = 52001;
+    uint32_t client_isn = 11000;
+    uint32_t sisn = do_handshake_port(s, cport, APP_SINK_PORT, client_isn);
+    CHECK(sisn != 0, "handshake to sink port");
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "sink connection exists");
+    if (!c)
+        return;
+
+    sink_len = 0;
+    sink_recv_calls = 0;
+    uint32_t rcv0 = c->rcv_nxt;
+    CHECK(rcv0 == client_isn + 1, "rcv_nxt after handshake");
+
+    uint8_t seg[512], pkt[1024];
+    /* 1) OOO segment: seq = rcv_nxt + 100, payload "BBBB" */
+    const char *late = "BBBB";
+    size_t late_len = 4;
+    cap_reset();
+    size_t sl =
+        build_tcp(rcv0 + 100, sisn + 1, TCP_ACK | TCP_PSH, cport, APP_SINK_PORT,
+                  (const uint8_t *)late, late_len, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    CHECK(c->rcv_nxt == rcv0, "rcv_nxt unchanged after OOO");
+    CHECK(sink_len == 0, "app received nothing for OOO-only");
+    int ooo_used = 0;
+    for (int i = 0; i < TCP_OOO_MAX; i++)
+        if (c->ooo[i].used)
+            ooo_used++;
+    CHECK(ooo_used == 1, "one OOO slot occupied");
+    /* Immediate dup ACK expected. */
+    int saw_ack = 0;
+    for (int i = 0; i < cap_count; i++) {
+        if (cap_tcp(i)->flags & TCP_ACK && cap_tcp_dlen(i) == 0 &&
+            ntohl(cap_tcp(i)->ack) == rcv0)
+            saw_ack = 1;
+    }
+    CHECK(saw_ack, "OOO produced immediate dup ACK at rcv_nxt");
+
+    /* 2) Fill the gap with 100 'A' bytes at rcv_nxt → deliver A then B. */
+    uint8_t gap[100];
+    memset(gap, 'A', sizeof(gap));
+    cap_reset();
+    sl = build_tcp(rcv0, sisn + 1, TCP_ACK | TCP_PSH, cport, APP_SINK_PORT, gap,
+                   sizeof(gap), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    CHECK(c->rcv_nxt == rcv0 + 100 + late_len,
+          "rcv_nxt advanced past gap + buffered OOO");
+    CHECK(sink_len == 100 + late_len, "app received full stream");
+    CHECK(sink_recv_calls == 2, "two in-order deliveries (gap then OOO)");
+    CHECK(memcmp(sink_buf, gap, 100) == 0, "gap bytes first");
+    CHECK(memcmp(sink_buf + 100, late, late_len) == 0, "OOO bytes after gap");
+    ooo_used = 0;
+    for (int i = 0; i < TCP_OOO_MAX; i++)
+        if (c->ooo[i].used)
+            ooo_used++;
+    CHECK(ooo_used == 0, "OOO queue drained");
+}
+
+static int g_connected_fired;
+static void on_connected_cb(struct tcp_conn *c, void *user) {
+    (void)c;
+    (void)user;
+    g_connected_fired = 1;
+}
+
+static void test_tcp_connect(struct stack *s) {
+    printf("test_tcp_connect\n");
+    g_connected_fired = 0;
+    uint16_t remote_port = 4242;
+    uint32_t peer_isn = 7777;
+
+    cap_reset();
+    struct tcp_conn *c =
+        tcp_connect(s, g_peer, remote_port, 0 /* ephemeral */, on_connected_cb,
+                    sink_recv, NULL, NULL);
+    CHECK(c != NULL, "tcp_connect allocated a TCB");
+    if (!c)
+        return;
+    CHECK(c->state == TCP_SYN_SENT, "state is SYN_SENT");
+    CHECK(c->local_port >= TCP_EPHEMERAL_LO, "ephemeral local port assigned");
+    CHECK(c->rto_running, "RTO armed for SYN");
+
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "outbound SYN captured");
+    if (idx < 0)
+        return;
+    struct tcp_hdr *syn = cap_tcp(idx);
+    CHECK((syn->flags & (TCP_SYN | TCP_ACK)) == TCP_SYN, "bare SYN (no ACK)");
+    CHECK(ntohs(syn->dst_port) == remote_port, "SYN to remote port");
+    uint32_t iss = ntohl(syn->seq);
+    uint16_t lport = ntohs(syn->src_port);
+    CHECK(lport == c->local_port, "SYN sport matches TCB");
+
+    /* Peer SYN-ACK. */
+    uint8_t seg[64], pkt[128];
+    cap_reset();
+    size_t sl = build_tcp(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port,
+                          lport, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    CHECK(c->state == TCP_ESTABLISHED, "ESTABLISHED after SYN-ACK");
+    CHECK(g_connected_fired, "on_connected fired");
+    CHECK(c->rcv_nxt == peer_isn + 1, "rcv_nxt = peer ISN + 1");
+    CHECK(c->snd_una == iss + 1, "our SYN acked");
+
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "final ACK emitted");
+    if (idx >= 0) {
+        struct tcp_hdr *ack = cap_tcp(idx);
+        CHECK((ack->flags & (TCP_ACK | TCP_SYN)) == TCP_ACK, "pure ACK");
+        CHECK(ntohl(ack->ack) == peer_isn + 1, "ACK covers peer SYN");
+    }
+
+    /* Bidirectional data. */
+    sink_len = 0;
+    sink_recv_calls = 0;
+    const char *hello = "from-peer";
+    cap_reset();
+    sl = build_tcp(peer_isn + 1, iss + 1, TCP_ACK | TCP_PSH, remote_port, lport,
+                   (const uint8_t *)hello, strlen(hello), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(sink_len == strlen(hello), "active conn received peer data");
+    CHECK(memcmp(sink_buf, hello, sink_len) == 0, "payload matches");
+
+    cap_reset();
+    const char *reply = "from-us";
+    ssize_t n = tcp_send(c, reply, strlen(reply));
+    CHECK(n == (ssize_t)strlen(reply), "tcp_send accepted data");
+    int found = 0;
+    for (int i = 0; i < cap_count; i++) {
+        size_t dl = cap_tcp_dlen(i);
+        if (dl == strlen(reply)) {
+            struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+            size_t hl = IPV4_HDR_LEN(ip);
+            struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+            if (memcmp(cap_buf[i] + hl + TCP_DATA_OFFSET(t), reply, dl) == 0)
+                found = 1;
+        }
+    }
+    CHECK(found, "active conn sent data segment");
+}
+
+/* Two stacks in one process: A connects to B's echo listener. */
+static int two_stack_echo_got;
+static char two_stack_echo_buf[64];
+static size_t two_stack_echo_len;
+
+static void two_stack_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
+                           void *user) {
+    (void)c;
+    (void)user;
+    if (two_stack_echo_len + len > sizeof(two_stack_echo_buf))
+        len = sizeof(two_stack_echo_buf) - two_stack_echo_len;
+    memcpy(two_stack_echo_buf + two_stack_echo_len, data, len);
+    two_stack_echo_len += len;
+    two_stack_echo_got = 1;
+}
+
+static int two_stack_connected;
+static void two_stack_on_conn(struct tcp_conn *c, void *user) {
+    (void)c;
+    (void)user;
+    two_stack_connected = 1;
+}
+
+static struct stack *g_stk_a, *g_stk_b;
+static void out_to_b(void *user, const uint8_t *pkt, size_t len) {
+    (void)user;
+    if (g_stk_b)
+        stack_input(g_stk_b, pkt, len);
+}
+static void out_to_a(void *user, const uint8_t *pkt, size_t len) {
+    (void)user;
+    if (g_stk_a)
+        stack_input(g_stk_a, pkt, len);
+}
+
+static void test_two_stacks_connect_echo(void) {
+    printf("test_two_stacks_connect_echo\n");
+    uint32_t ip_a = inet_addr("10.0.0.2");
+    uint32_t ip_b = inet_addr("10.0.0.1");
+
+    static struct stack a, b;
+    g_stk_a = &a;
+    g_stk_b = &b;
+    stack_init(&a, ip_a, out_to_b, NULL);
+    stack_init(&b, ip_b, out_to_a, NULL);
+    stack_tick(&a, 8000);
+    stack_tick(&b, 8000);
+    apps_register(&b); /* B listens: echo 9999, http 80, udp 7 */
+
+    two_stack_connected = 0;
+    two_stack_echo_got = 0;
+    two_stack_echo_len = 0;
+
+    struct tcp_conn *c =
+        tcp_connect(&a, ip_b, APP_TCP_ECHO_PORT, 0, two_stack_on_conn,
+                    two_stack_recv, NULL, NULL);
+    CHECK(c != NULL, "A tcp_connect ok");
+    if (!c)
+        return;
+    CHECK(two_stack_connected, "handshake completed via bridge");
+    CHECK(c->state == TCP_ESTABLISHED, "A ESTABLISHED");
+    /* Find B's side. */
+    struct tcp_conn *bc = NULL;
+    for (int i = 0; i < TCP_MAX_CONNS; i++) {
+        if (b.conns[i].used && b.conns[i].state == TCP_ESTABLISHED) {
+            bc = &b.conns[i];
+            break;
+        }
+    }
+    CHECK(bc != NULL, "B has ESTABLISHED conn");
+    if (!bc)
+        return;
+
+    const char *msg = "cross-stack";
+    ssize_t n = tcp_send(c, msg, strlen(msg));
+    CHECK(n == (ssize_t)strlen(msg), "A sent to B");
+    /* B's echo should deliver back into two_stack_recv on A. */
+    CHECK(two_stack_echo_got, "A received echo from B");
+    CHECK(two_stack_echo_len == strlen(msg), "echo length matches");
+    CHECK(memcmp(two_stack_echo_buf, msg, strlen(msg)) == 0, "echo payload");
+
+    g_stk_a = g_stk_b = NULL;
+}
+
+static void test_delayed_ack(struct stack *s) {
+    printf("test_delayed_ack\n");
+    s->delayed_ack = 1;
+    uint64_t da_before = s->delayed_acks;
+
+    uint16_t cport = 52010;
+    uint32_t client_isn = 13000;
+    uint32_t sisn = do_handshake_port(s, cport, APP_SINK_PORT, client_isn);
+    CHECK(sisn != 0, "handshake for delayed-ack test");
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "conn exists");
+    if (!c) {
+        s->delayed_ack = 0;
+        return;
+    }
+
+    /* Deliver one data segment; sink does not reply → delayed ACK pending. */
+    uint8_t seg[128], pkt[256];
+    const char *data = "delay-me";
+    cap_reset();
+    size_t sl =
+        build_tcp(client_isn + 1, sisn + 1, TCP_ACK | TCP_PSH, cport,
+                  APP_SINK_PORT, (const uint8_t *)data, strlen(data), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    CHECK(c->ack_pending, "delayed ACK scheduled");
+    /* No pure ACK should have been emitted yet (sink does not send data). */
+    int pure_ack = 0;
+    for (int i = 0; i < cap_count; i++) {
+        if ((cap_tcp(i)->flags & TCP_ACK) && cap_tcp_dlen(i) == 0)
+            pure_ack = 1;
+    }
+    CHECK(!pure_ack, "no immediate pure ACK while delayed_ack enabled");
+
+    uint32_t deadline = c->ack_deadline_ms;
+    cap_reset();
+    stack_tick(s, deadline + 1);
+    CHECK(!c->ack_pending, "ack_pending cleared after tick");
+    CHECK(s->delayed_acks == da_before + 1, "delayed_acks counter +1");
+    pure_ack = 0;
+    for (int i = 0; i < cap_count; i++) {
+        if ((cap_tcp(i)->flags & TCP_ACK) && cap_tcp_dlen(i) == 0 &&
+            ntohl(cap_tcp(i)->ack) == client_isn + 1 + strlen(data))
+            pure_ack = 1;
+    }
+    CHECK(pure_ack, "delayed ACK flushed by tcp_tick");
+
+    /* OOO still forces an immediate ACK. */
+    cap_reset();
+    sl = build_tcp(client_isn + 1 + strlen(data) + 50, sisn + 1, TCP_ACK | TCP_PSH,
+                   cport, APP_SINK_PORT, (const uint8_t *)"X", 1, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    pure_ack = 0;
+    for (int i = 0; i < cap_count; i++) {
+        if ((cap_tcp(i)->flags & TCP_ACK) && cap_tcp_dlen(i) == 0)
+            pure_ack = 1;
+    }
+    CHECK(pure_ack, "OOO still ACKs immediately with delayed_ack on");
+    CHECK(!c->ack_pending, "immediate OOO ACK does not leave pending");
+
+    s->delayed_ack = 0; /* restore default for remaining tests */
+}
+
+static void test_metrics_json(struct stack *s) {
+    printf("test_metrics_json\n");
+    char buf[8192];
+    size_t n = stack_metrics_json(s, buf, sizeof(buf));
+    CHECK(n > 0, "metrics JSON produced");
+    CHECK(n == strlen(buf), "returned length matches strlen");
+    CHECK(buf[0] == '{', "starts with object");
+    CHECK(strstr(buf, "\"rx_packets\"") != NULL, "has rx_packets");
+    CHECK(strstr(buf, "\"tx_packets\"") != NULL, "has tx_packets");
+    CHECK(strstr(buf, "\"connections\"") != NULL, "has connections array");
+    CHECK(strstr(buf, "\"delayed_acks\"") != NULL, "has delayed_acks");
+    CHECK(buf[n - 1] == '}', "ends with object close");
+
+    /* Tiny buffer must fail cleanly. */
+    char tiny[8];
+    CHECK(stack_metrics_json(s, tiny, sizeof(tiny)) == 0,
+          "too-small buffer returns 0");
+}
+
+static void test_admin_metrics_http(struct stack *s) {
+    printf("test_admin_metrics_http\n");
+    uint16_t cport = 52020;
+    uint32_t client_isn = 14000;
+    uint8_t seg[512], pkt[1024];
+
+    cap_reset();
+    size_t sl =
+        build_tcp(client_isn, 0, TCP_SYN, cport, APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "metrics HTTP SYN-ACK");
+    if (idx < 0)
+        return;
+    uint32_t sisn = ntohl(cap_tcp(idx)->seq);
+
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_HTTP_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    const char *req = "GET /_admin/metrics HTTP/1.0\r\n\r\n";
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK | TCP_PSH, cport,
+                   APP_HTTP_PORT, (const uint8_t *)req, strlen(req), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    int found_json = 0, found_ctype = 0;
+    for (int i = 0; i < cap_count; i++) {
+        size_t dl = cap_tcp_dlen(i);
+        if (dl == 0)
+            continue;
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        size_t hl = IPV4_HDR_LEN(ip);
+        struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+        char tmp[4096];
+        size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+        memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+        tmp[n] = '\0';
+        if (strstr(tmp, "application/json"))
+            found_ctype = 1;
+        if (strstr(tmp, "rx_packets") || strstr(tmp, "\"connections\""))
+            found_json = 1;
+    }
+    CHECK(found_ctype || found_json, "metrics HTTP returned JSON body/headers");
+    CHECK(found_json, "metrics body contains counter fields");
+}
+
 int main(void) {
     g_local = inet_addr("10.0.0.2");
     g_peer = inet_addr("10.0.0.1");
 
-    struct stack s;
+    /* struct stack is multi-MB (per-conn send + OOO buffers); keep it off
+     * the call stack so we do not blow the default thread stack. */
+    static struct stack s;
     stack_init(&s, g_local, cap_output, NULL);
     stack_tick(&s, 1000); /* establish a clock base */
     apps_register(&s);
+    /* Sink listener for OOO / delayed-ACK tests (no reply → pure ACKs). */
+    CHECK(tcp_listen(&s, APP_SINK_PORT, NULL, sink_recv, NULL, NULL) == 0,
+          "register sink listener");
 
     test_checksum();
     test_seq_arith();
@@ -638,6 +1044,13 @@ int main(void) {
     test_rto_reduces_cwnd(&s);
     test_stack_dump(&s);
     test_admin_http(&s);
+
+    test_ooo_reassembly(&s);
+    test_tcp_connect(&s);
+    test_two_stacks_connect_echo();
+    test_delayed_ack(&s);
+    test_metrics_json(&s);
+    test_admin_metrics_http(&s);
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

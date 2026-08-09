@@ -13,16 +13,17 @@ adds the tests + debugging workflow that proves it works.
 - ✅ **M3** TCP three-way handshake
 - ✅ **M4** TCP data transfer (reliable, RTO per RFC 6298, Karn's algorithm)
 - ✅ **M5** TCP teardown (FIN dance, TIME_WAIT)
-- 🟡 **M6** Sliding window — send-side window is implemented; receive-side
-  reassembly + window-scaling option still to do
+- 🟡 **M6** Sliding window — send window + **receive-side OOO reassembly**
+  done; window-scaling option still to do
 - ✅ **M7** Congestion control (Reno) — IW10, slow start, congestion
   avoidance, fast retransmit/recovery, RTO → slow start (RFC 5681)
-- ✅ **M8** Multi-connection demux by 4-tuple (callback API; sockets-style
-  `accept()` still to do)
+- 🟡 **M8** Multi-connection demux by 4-tuple + **active open
+  (`tcp_connect` / `SYN_SENT`)**; sockets-style `accept()` still to do
 - ✅ **M9** HTTP/1.0 server (`GET` → static page)
 - ⏳ **M10** TLS → HTTPS
 - 🟡 **M11** Observability — partial: `stack_dump`, global + per-conn
-  counters, `GET /_admin/connections`, optional pcap writer, `--verbose`;
+  counters, `GET /_admin/connections`, **`GET /_admin/metrics` JSON**,
+  optional pcap writer, `--verbose`, optional `--delayed-ack`;
   structured tracing / histograms still open
 
 The protocol core is unit-tested on the host with no TUN and no root
@@ -238,16 +239,18 @@ silly window syndrome.
 
 **Steps.**
 1. Track `snd_una`, `snd_nxt`, `snd_wnd`. Send up to
-   `snd_una + snd_wnd`.
-2. Each ACK advances `snd_una`, updates `snd_wnd`.
-3. Advertise `rcv_wnd` on every outgoing segment.
-4. Zero-window → 1-byte probe.
+   `snd_una + snd_wnd`. ✅
+2. Each ACK advances `snd_una`, updates `snd_wnd`. ✅
+3. Advertise `rcv_wnd` on every outgoing segment. ✅
+4. Zero-window → 1-byte probe. ✅ (1-byte when rwnd=0)
+5. **Receive reassembly:** buffer OOO segments, deliver in order when
+   the gap fills. ✅ (fixed queue, 8 × 1460 B)
 
 **Edge cases.** Window updates without ACK advancing; silly window —
 don't advertise tiny increases.
 
-**Tests.** `iperf3` throughput jumps 10–100×. With `netem delay 50ms`,
-watch BDP-limited rate.
+**Tests.** Host suite covers OOO gap-fill; `iperf3` for throughput.
+With `netem delay 50ms`, watch BDP-limited rate.
 
 **Debugging.** Wireshark TCP Stream Graph → Window Scaling;
 `ss -tinm`.
@@ -294,16 +297,17 @@ moment it clicks.
 event loop vs threads; epoll/kqueue analog.
 
 **Steps.**
-1. Hash table: 4-tuple → TCB.
-2. Listeners keyed by `(local_ip, local_port)`.
-3. SYN → SYN queue; final ACK → accept queue.
-4. App `accept()` → next from accept queue.
+1. Hash table: 4-tuple → TCB. ✅ (fixed array + linear scan)
+2. Listeners keyed by `(local_ip, local_port)`. ✅
+3. **Active open:** `tcp_connect` → `SYN_SENT` → SYN-ACK → ESTABLISHED. ✅
+4. SYN → SYN queue; final ACK → accept queue. (callback `on_accept` today)
+5. App `accept()` → next from accept queue. ⏳ sockets-style still open
 
 **Edge cases.** Backlog overflow → drop or RST; duplicate SYN; TIME_WAIT
 4-tuple collision (RFC 6191).
 
-**Tests.** `ab -n 1000 -c 50` load. `dump-connections` returns to
-baseline.
+**Tests.** Host suite: two stacks bridged in-process; crafted SYN-ACK.
+`ab -n 1000 -c 50` load. `dump-connections` returns to baseline.
 
 **Debugging.** Per-connection log levels; "show me one connection"
 command.
@@ -358,12 +362,13 @@ Wireshark to decrypt the capture.
 **Goal.** Make the stack debuggable by future-you.
 
 **Steps.**
-1. Emit pcap dumps of every packet sent/received.
+1. Emit pcap dumps of every packet sent/received. ✅ (`--pcap`)
 2. Structured per-connection tracing (state transitions + seq + window
-   + cwnd + ssthresh).
-3. `/_admin/connections` endpoint with live TCB state.
-4. Counters: bytes in/out, retransmits, dup ACKs, RTO hits.
-   Histograms: RTT, segment size.
+   + cwnd + ssthresh). 🟡 (`--verbose` for state/cwnd; full trace open)
+3. `/_admin/connections` endpoint with live TCB state. ✅
+4. `/_admin/metrics` JSON counters + brief per-conn stats. ✅
+5. Counters: bytes in/out, retransmits, dup ACKs, RTO hits,
+   delayed ACKs. ✅ Histograms: RTT, segment size. ⏳
 
 **Stretch.** Built-in REPL; Perfetto/Chrome-trace integration for
 packet-flow flame graphs.

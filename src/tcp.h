@@ -19,6 +19,7 @@ struct stack;
 enum tcp_state {
     TCP_CLOSED = 0,
     TCP_LISTEN,
+    TCP_SYN_SENT,   /* active open: SYN sent, waiting for SYN-ACK */
     TCP_SYN_RCVD,
     TCP_ESTABLISHED,
     TCP_FIN_WAIT_1,
@@ -35,6 +36,13 @@ enum tcp_state {
 #define TCP_MAX_CONNS    64
 #define TCP_MAX_LISTENERS 8
 
+/* Fixed out-of-order receive reassembly queue (M6 receive side). */
+#define TCP_OOO_MAX 8
+#define TCP_OOO_SEG 1460
+
+/* Delayed ACK hold time (only when stack->delayed_ack is enabled). */
+#define TCP_DELAYED_ACK_MS 40u
+
 /* Initial congestion window (RFC 6928 IW10). */
 #define TCP_IW           (10u * TCP_MSS)
 /* Initial slow-start threshold (large → stay in slow start until loss). */
@@ -44,16 +52,30 @@ enum tcp_state {
  * demo cycles do not pile up dormant control blocks. */
 #define TCP_TIME_WAIT_MS 10000
 
+/* Ephemeral local-port range for active open (IANA dynamic/private). */
+#define TCP_EPHEMERAL_LO 49152u
+#define TCP_EPHEMERAL_HI 65535u
+
 struct tcp_conn;
 
 /* A new connection reached ESTABLISHED. Set conn->user here to attach
  * per-connection app state; it is passed back to on_recv/on_close. */
 typedef void (*tcp_accept_cb)(struct tcp_conn *c, void *user);
+/* Same shape as accept: used for active-open completion (tcp_connect). */
+typedef void (*tcp_conn_cb)(struct tcp_conn *c, void *user);
 /* In-order bytes arrived. */
 typedef void (*tcp_recv_cb)(struct tcp_conn *c, const uint8_t *data,
                             size_t len, void *user);
 /* Connection fully closed (peer FIN delivered, or reset). */
 typedef void (*tcp_close_cb)(struct tcp_conn *c, void *user);
+
+/* One buffered out-of-order segment awaiting the gap to fill. */
+struct tcp_ooo_seg {
+    int      used;
+    uint32_t seq;
+    uint16_t len;
+    uint8_t  data[TCP_OOO_SEG];
+};
 
 struct tcp_listener {
     int           used;
@@ -118,11 +140,23 @@ struct tcp_conn {
     int      in_fast_recovery; /* currently in Reno fast recovery        */
     uint32_t recover;          /* recovery point (snd_nxt at loss)       */
 
+    /* Out-of-order receive reassembly (fixed table; drop if full). */
+    struct tcp_ooo_seg ooo[TCP_OOO_MAX];
+
+    /* Delayed ACK (enabled only when stack->delayed_ack != 0). */
+    int      ack_pending;
+    uint32_t ack_deadline_ms;
+
     /* Per-connection observability. */
     uint64_t bytes_sent, bytes_acked, segs_sent, segs_rexmit;
     uint32_t max_cwnd_seen;
 
     struct tcp_listener *listener;
+    /* App callbacks: copied from the listener on passive open, or set
+     * directly by tcp_connect for active open. */
+    tcp_conn_cb  on_connected;
+    tcp_recv_cb  on_recv;
+    tcp_close_cb on_close;
     void *user;
 };
 
@@ -133,6 +167,15 @@ const char *tcp_state_name(enum tcp_state st);
  * listener table is full. */
 int tcp_listen(struct stack *s, uint16_t port, tcp_accept_cb on_accept,
                tcp_recv_cb on_recv, tcp_close_cb on_close, void *user);
+
+/* Active open: allocate a TCB, enter SYN_SENT, emit SYN. `local_port` 0
+ * picks an ephemeral port in [49152, 65535]. Returns the connection or
+ * NULL on failure (no free TCB / no free ephemeral port). on_connected
+ * fires when the handshake completes (may be NULL). */
+struct tcp_conn *tcp_connect(struct stack *s, uint32_t remote_ip,
+                             uint16_t remote_port, uint16_t local_port,
+                             tcp_conn_cb on_connected, tcp_recv_cb on_recv,
+                             tcp_close_cb on_close, void *user);
 
 /* Queue `len` bytes for reliable, ordered delivery. Returns the number of
  * bytes accepted (may be less than len if the send buffer is full). */

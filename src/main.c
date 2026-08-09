@@ -56,6 +56,7 @@ static void usage(const char *argv0) {
             "  -h, --help          show this help and exit\n"
             "  -v, --verbose       log TCP state and cwnd changes to stderr\n"
             "      --pcap PATH     write every rx/tx IPv4 packet to a pcap file\n"
+            "      --delayed-ack   hold pure data ACKs ~40ms (demo; off by default)\n"
             "\n"
             "Environment:\n"
             "  USERTCP_PCAP=PATH   same as --pcap PATH\n"
@@ -69,13 +70,16 @@ static void usage(const char *argv0) {
             "  nc -u %s 7              UDP echo\n"
             "  nc %s 9999              TCP echo\n"
             "  curl http://%s/         HTTP/1.0 page\n"
-            "  curl http://%s/_admin/connections   live TCB dump\n",
-            argv0, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP);
+            "  curl http://%s/_admin/connections   live TCB dump\n"
+            "  curl http://%s/_admin/metrics       JSON metrics\n",
+            argv0, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP,
+            STACK_IP);
 }
 
 int main(int argc, char **argv) {
     char ifname[IFNAMSIZ] = {0};
     int verbose = 0;
+    int delayed_ack = 0;
     const char *pcap_path = getenv("USERTCP_PCAP");
 
     for (int i = 1; i < argc; i++) {
@@ -85,6 +89,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             verbose = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--delayed-ack") == 0) {
+            delayed_ack = 1;
             continue;
         }
         if (strcmp(argv[i], "--pcap") == 0) {
@@ -130,14 +138,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pcap: writing to %s\n", pcap_path);
     }
 
-    struct stack stack;
+    /* ~5 MB with per-conn send + OOO buffers — keep off the call stack. */
+    static struct stack stack;
     stack_init(&stack, inet_addr(STACK_IP), tun_output, NULL);
     stack.verbose = verbose;
+    stack.delayed_ack = delayed_ack;
     g_stack = &stack;
     apps_register(&stack);
 
-    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s\n", ifname, STACK_IP,
-            g_tun_fd, verbose ? " [verbose]" : "");
+    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s\n", ifname, STACK_IP,
+            g_tun_fd, verbose ? " [verbose]" : "",
+            delayed_ack ? " [delayed-ack]" : "");
 #if defined(__APPLE__)
     fprintf(stderr,
             "\n  in another terminal, bring the interface up:\n"
@@ -154,8 +165,9 @@ int main(int argc, char **argv) {
             "    nc %s 9999              # TCP echo\n"
             "    curl http://%s/         # HTTP/1.0 served by the stack\n"
             "    curl http://%s/_admin/connections  # live TCB dump\n"
+            "    curl http://%s/_admin/metrics      # JSON metrics\n"
             "\n  Ctrl-C to quit.\n\n",
-            STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP);
+            STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP);
 
     unsigned char buf[2048];
     struct pollfd pfd = {.fd = g_tun_fd, .events = POLLIN};

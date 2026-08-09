@@ -28,6 +28,8 @@ static void tcp_echo_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
  * then dispatch on the request-target:
  *   GET /                     → canned HTML page
  *   GET /_admin/connections   → text/plain stack_dump
+ *   GET /_admin/metrics       → application/json counters + per-conn
+ *   GET /metrics              → same as /_admin/metrics
  * Per-connection state comes from a fixed pool so the app stays
  * allocation-free. */
 struct http_state {
@@ -115,16 +117,31 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
             /* Fallback if fmemopen is unavailable. */
             snprintf(body, sizeof(body),
                      "usertcp admin\nrx=%llu tx=%llu retransmits=%llu "
-                     "dup_acks=%llu fast_rexmit=%llu rto=%llu\n",
+                     "dup_acks=%llu fast_rexmit=%llu rto=%llu "
+                     "delayed_acks=%llu\n",
                      (unsigned long long)c->stack->rx_packets,
                      (unsigned long long)c->stack->tx_packets,
                      (unsigned long long)c->stack->retransmits,
                      (unsigned long long)c->stack->dup_acks,
                      (unsigned long long)c->stack->fast_retransmits,
-                     (unsigned long long)c->stack->rto_events);
+                     (unsigned long long)c->stack->rto_events,
+                     (unsigned long long)c->stack->delayed_acks);
         }
         size_t blen = strlen(body);
         http_send_response(c, "text/plain; charset=utf-8", body, blen);
+        return;
+    }
+
+    if (http_path_is(st->buf, st->len, "/_admin/metrics") ||
+        http_path_is(st->buf, st->len, "/metrics")) {
+        char body[8192];
+        size_t blen = stack_metrics_json(c->stack, body, sizeof(body));
+        if (blen == 0) {
+            const char *err = "{\"error\":\"buffer too small\"}";
+            http_send_response(c, "application/json", err, strlen(err));
+        } else {
+            http_send_response(c, "application/json", body, blen);
+        }
         return;
     }
 
@@ -134,8 +151,9 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
         "<h1>Served from a user-space TCP/IP stack</h1>"
         "<p>Every byte of this response — IP, TCP, and HTTP — was framed "
         "by hand-written C on top of a TUN device.</p>"
-        "<p>Try <a href=\"/_admin/connections\">/_admin/connections</a> "
-        "for a live stack dump.</p>\n";
+        "<p>Admin: "
+        "<a href=\"/_admin/connections\">/_admin/connections</a> (text), "
+        "<a href=\"/_admin/metrics\">/_admin/metrics</a> (JSON).</p>\n";
     http_send_response(c, "text/html; charset=utf-8", page, sizeof(page) - 1);
 }
 
