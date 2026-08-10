@@ -13,6 +13,7 @@
 #include <sys/types.h>
 
 #include "tcp.h"
+#include "trace.h"
 
 /* Emit one fully-formed IPv4 packet. */
 typedef void (*stack_output_fn)(void *user, const uint8_t *pkt, size_t len);
@@ -41,10 +42,18 @@ struct stack {
     int verbose;     /* log TCP state / cwnd transitions to stderr */
     int delayed_ack; /* 0 (default): ACK data immediately for test
                       * compatibility; 1: hold ~40ms then flush */
+    int window_scale; /* 0 (default): no WS option; 1: advertise scale */
+    int nagle;        /* 0 (default): send immediately; 1: coalesce small */
+    int trace;        /* 0 (default): no ring; 1: record trace_event() */
 
     struct udp_listener udp_listeners[UDP_MAX_LISTENERS];
     struct tcp_listener tcp_listeners[TCP_MAX_LISTENERS];
     struct tcp_conn     conns[TCP_MAX_CONNS];
+
+    /* Structured event ring (see trace.h); only written when trace != 0. */
+    struct trace_event trace_events[TRACE_RING_SIZE];
+    unsigned           trace_head;  /* next write index (monotone) */
+    unsigned           trace_count; /* valid entries, ≤ TRACE_RING_SIZE */
 
     /* Observability counters. */
     uint64_t rx_packets, tx_packets;
@@ -52,6 +61,7 @@ struct stack {
     uint64_t retransmits, resets;
     uint64_t dup_acks, fast_retransmits, rto_events;
     uint64_t delayed_acks; /* pure ACKs flushed by the delayed-ACK timer */
+    uint64_t zwp_probes;   /* zero-window probe segments sent */
 };
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
@@ -70,6 +80,9 @@ void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,
 
 /* Dump global counters and every active connection to `out` (text/plain). */
 void stack_dump(struct stack *s, FILE *out);
+
+/* Dump the structured event ring (see stack_dump_trace in trace.h). */
+void stack_dump_trace(struct stack *s, FILE *out);
 
 /* Write a compact JSON metrics snapshot into `buf` (no external JSON lib).
  * Returns bytes written excluding the trailing NUL, or 0 if `buflen` is too

@@ -36,12 +36,23 @@ enum tcp_state {
 #define TCP_MAX_CONNS    64
 #define TCP_MAX_LISTENERS 8
 
+/* Default MSS when peer does not advertise one (historical IPv4 default).
+ * We prefer TCP_MSS as the working default so demos stay efficient; the
+ * peer value is used once a SYN MSS option is parsed. */
+#define TCP_DEFAULT_PEER_MSS TCP_MSS
+
+/* Window scale we advertise when stack->window_scale is enabled (×64). */
+#define TCP_WSCALE_SHIFT 6
+
 /* Fixed out-of-order receive reassembly queue (M6 receive side). */
 #define TCP_OOO_MAX 8
 #define TCP_OOO_SEG 1460
 
 /* Delayed ACK hold time (only when stack->delayed_ack is enabled). */
 #define TCP_DELAYED_ACK_MS 40u
+
+/* Zero-window probe interval when peer rwnd is 0 and data is pending. */
+#define TCP_ZWP_MS 1000u
 
 /* Initial congestion window (RFC 6928 IW10). */
 #define TCP_IW           (10u * TCP_MSS)
@@ -99,12 +110,18 @@ struct tcp_conn {
     uint32_t snd_una; /* oldest unacknowledged sequence number */
     uint32_t snd_nxt; /* next sequence number to send          */
     uint32_t iss;     /* our initial send sequence number      */
-    uint32_t snd_wnd; /* peer's advertised receive window      */
+    uint32_t snd_wnd; /* peer's advertised receive window (scaled) */
     uint32_t snd_max; /* highest sequence number ever sent (rexmit stats) */
 
     /* Receive sequence space. */
     uint32_t rcv_nxt; /* next sequence number we expect        */
     uint32_t irs;     /* peer's initial sequence number        */
+
+    /* TCP options negotiated on SYN/SYN-ACK (0 scale = no scaling). */
+    uint8_t  snd_wscale; /* scale applied to peer's wire window  */
+    uint8_t  rcv_wscale; /* scale we apply when advertising      */
+    int      wscale_ok;  /* both sides offered Window Scale      */
+    uint16_t peer_mss;   /* peer MSS, or TCP_DEFAULT_PEER_MSS    */
 
     /* Send buffer: unacknowledged + unsent app bytes. sndbuf[0] carries
      * sequence number snd_data_seq; bytes are popped from the front as they
@@ -146,6 +163,11 @@ struct tcp_conn {
     /* Delayed ACK (enabled only when stack->delayed_ack != 0). */
     int      ack_pending;
     uint32_t ack_deadline_ms;
+
+    /* Zero-window probe timer (peer rwnd 0 with unsent data). */
+    int      zwp_running;
+    int      zwp_force; /* timer fired: send_pending may emit 1-byte probe */
+    uint32_t zwp_deadline_ms;
 
     /* Per-connection observability. */
     uint64_t bytes_sent, bytes_acked, segs_sent, segs_rexmit;

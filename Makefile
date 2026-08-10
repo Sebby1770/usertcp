@@ -4,7 +4,7 @@ LDFLAGS ?=
 
 # The protocol core (everything except the TUN glue and the entry point).
 # Shared by the binary and the host-side test harness.
-CORE := src/net.c src/stack.c src/tcp.c src/app.c
+CORE := src/net.c src/stack.c src/tcp.c src/app.c src/trace.c
 SRC  := src/main.c src/tun.c src/pcap.c $(CORE)
 OBJ  := $(SRC:.c=.o)
 BIN  := usertcp

@@ -3,6 +3,40 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-08-10
+
+### Added
+- **MSS option**: advertise `TCP_MSS` on every SYN/SYN-ACK; parse peer
+  MSS into `conn->peer_mss`; send chunks capped to
+  `min(TCP_MSS, peer_mss)`. (`src/tcp.{c,h}`, `src/net.h`)
+- **Window scale option** (M6 finish, RFC 7323): optional
+  `stack->window_scale` (default **off**). When enabled (`--wscale`),
+  advertise shift `TCP_WSCALE_SHIFT` (6 → ×64). Negotiate only if both
+  sides offer; apply `snd_wnd = wire << snd_wscale` after the handshake
+  (SYN windows unscaled).
+- **Nagle** (optional): `stack->nagle` / CLI `--nagle` (default off).
+  Hold a partial new segment while unacked data is in flight.
+- **Zero-window probe**: formal timer (`TCP_ZWP_MS`); 1-byte probe when
+  peer `rwnd == 0` with unsent data; counter `zwp_probes`.
+- **HTTP/1.1 keep-alive** (M9 stretch): honour `Connection: keep-alive`
+  / HTTP/1.1 default; do not always `tcp_close` after a response; reset
+  request buffer for the next GET; cap 100 requests per connection.
+- **Structured event ring** (M11): `src/trace.{c,h}` — fixed ring of 64
+  events (STATE, CC, RTO, ACK, REXMIT, OPT, ZWP). `trace_event()` from
+  key TCP paths when `stack->trace` is set. `stack_dump_trace()`,
+  `GET /_admin/trace`, CLI `--trace`.
+
+### Changed
+- SYN/SYN-ACK now carry a TCP options section (at least MSS).
+- HTTP status line may be `HTTP/1.1` when keep-alive is selected.
+- README / roadmap: M6 window scale done; M9 keep-alive; M11 trace ring.
+
+### Tests
+- MSS on SYN-ACK + peer_mss storage, window-scale negotiation + scaled
+  `snd_wnd`, Nagle coalesce, keep-alive second request, non-empty trace
+  after traffic + admin dump.
+- Host suite: 175 checks (was 134).
+
 ## [0.3.0] - 2026-08-09
 
 ### Added

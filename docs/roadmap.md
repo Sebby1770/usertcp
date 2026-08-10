@@ -13,18 +13,17 @@ adds the tests + debugging workflow that proves it works.
 - ✅ **M3** TCP three-way handshake
 - ✅ **M4** TCP data transfer (reliable, RTO per RFC 6298, Karn's algorithm)
 - ✅ **M5** TCP teardown (FIN dance, TIME_WAIT)
-- 🟡 **M6** Sliding window — send window + **receive-side OOO reassembly**
-  done; window-scaling option still to do
+- ✅ **M6** Sliding window — send window, receive OOO reassembly, **MSS
+  + window-scale options**, zero-window probe
 - ✅ **M7** Congestion control (Reno) — IW10, slow start, congestion
   avoidance, fast retransmit/recovery, RTO → slow start (RFC 5681)
 - 🟡 **M8** Multi-connection demux by 4-tuple + **active open
   (`tcp_connect` / `SYN_SENT`)**; sockets-style `accept()` still to do
-- ✅ **M9** HTTP/1.0 server (`GET` → static page)
+- ✅ **M9** HTTP server (`GET` → static page) + **HTTP/1.1 keep-alive**
 - ⏳ **M10** TLS → HTTPS
-- 🟡 **M11** Observability — partial: `stack_dump`, global + per-conn
-  counters, `GET /_admin/connections`, **`GET /_admin/metrics` JSON**,
-  optional pcap writer, `--verbose`, optional `--delayed-ack`;
-  structured tracing / histograms still open
+- 🟡 **M11** Observability — `stack_dump`, counters, admin HTTP,
+  **JSON metrics**, **structured event ring** (`/_admin/trace`), pcap,
+  `--verbose` / `--trace` / `--delayed-ack`; histograms still open
 
 The protocol core is unit-tested on the host with no TUN and no root
 (`make test`).
@@ -255,7 +254,7 @@ With `netem delay 50ms`, watch BDP-limited rate.
 **Debugging.** Wireshark TCP Stream Graph → Window Scaling;
 `ss -tinm`.
 
-**Stretch.** Window scaling option (essential ≥1ms RTT); SACK (RFC 2018).
+**Stretch.** ~~Window scaling option~~ ✅ (v0.4); SACK (RFC 2018).
 
 ---
 
@@ -327,7 +326,7 @@ command.
 
 **Tests.** `curl -v http://10.0.0.2:9999/`. Malformed requests.
 
-**Stretch.** HTTP/1.1 keep-alive; chunked; range requests.
+**Stretch.** ~~HTTP/1.1 keep-alive~~ ✅ (v0.4); chunked; range requests.
 
 ---
 
@@ -364,11 +363,12 @@ Wireshark to decrypt the capture.
 **Steps.**
 1. Emit pcap dumps of every packet sent/received. ✅ (`--pcap`)
 2. Structured per-connection tracing (state transitions + seq + window
-   + cwnd + ssthresh). 🟡 (`--verbose` for state/cwnd; full trace open)
+   + cwnd + ssthresh). ✅ (v0.4 event ring + `--trace` / `/_admin/trace`;
+   `--verbose` still logs state/cwnd to stderr)
 3. `/_admin/connections` endpoint with live TCB state. ✅
 4. `/_admin/metrics` JSON counters + brief per-conn stats. ✅
 5. Counters: bytes in/out, retransmits, dup ACKs, RTO hits,
-   delayed ACKs. ✅ Histograms: RTT, segment size. ⏳
+   delayed ACKs, ZWP probes. ✅ Histograms: RTT, segment size. ⏳
 
 **Stretch.** Built-in REPL; Perfetto/Chrome-trace integration for
 packet-flow flame graphs.

@@ -37,14 +37,17 @@ void stack_dump(struct stack *s, FILE *out) {
             (unsigned long long)s->tx_bytes);
     fprintf(out,
             "retransmits=%llu resets=%llu dup_acks=%llu fast_retransmits=%llu "
-            "rto_events=%llu delayed_acks=%llu\n",
+            "rto_events=%llu delayed_acks=%llu zwp_probes=%llu\n",
             (unsigned long long)s->retransmits,
             (unsigned long long)s->resets,
             (unsigned long long)s->dup_acks,
             (unsigned long long)s->fast_retransmits,
             (unsigned long long)s->rto_events,
-            (unsigned long long)s->delayed_acks);
-    fprintf(out, "now_ms=%u delayed_ack=%d\n\n", s->now_ms, s->delayed_ack);
+            (unsigned long long)s->delayed_acks,
+            (unsigned long long)s->zwp_probes);
+    fprintf(out,
+            "now_ms=%u delayed_ack=%d window_scale=%d nagle=%d trace=%d\n\n",
+            s->now_ms, s->delayed_ack, s->window_scale, s->nagle, s->trace);
 
     int nconn = 0;
     for (int i = 0; i < TCP_MAX_CONNS; i++) {
@@ -59,6 +62,9 @@ void stack_dump(struct stack *s, FILE *out) {
                 c->local_port, rip, c->remote_port, tcp_state_name(c->state));
         fprintf(out, "  snd_una=%u snd_nxt=%u rcv_nxt=%u snd_wnd=%u\n",
                 c->snd_una, c->snd_nxt, c->rcv_nxt, c->snd_wnd);
+        fprintf(out,
+                "  peer_mss=%u wscale_ok=%d snd_wscale=%u rcv_wscale=%u\n",
+                c->peer_mss, c->wscale_ok, c->snd_wscale, c->rcv_wscale);
         fprintf(out,
                 "  cwnd=%u ssthresh=%u dup_acks=%d in_fr=%d recover=%u "
                 "max_cwnd=%u\n",
@@ -91,7 +97,9 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         "\"retransmits\":%llu,\"resets\":%llu,"
         "\"dup_acks\":%llu,\"fast_retransmits\":%llu,"
         "\"rto_events\":%llu,\"delayed_acks\":%llu,"
-        "\"delayed_ack\":%s,\"now_ms\":%u,\"connections\":[",
+        "\"zwp_probes\":%llu,"
+        "\"delayed_ack\":%s,\"window_scale\":%s,\"nagle\":%s,"
+        "\"trace\":%s,\"now_ms\":%u,\"connections\":[",
         (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
         (unsigned long long)s->rx_bytes, (unsigned long long)s->tx_bytes,
         (unsigned long long)s->retransmits, (unsigned long long)s->resets,
@@ -99,7 +107,10 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         (unsigned long long)s->fast_retransmits,
         (unsigned long long)s->rto_events,
         (unsigned long long)s->delayed_acks,
-        s->delayed_ack ? "true" : "false", s->now_ms);
+        (unsigned long long)s->zwp_probes,
+        s->delayed_ack ? "true" : "false",
+        s->window_scale ? "true" : "false", s->nagle ? "true" : "false",
+        s->trace ? "true" : "false", s->now_ms);
     if (n < 0 || (size_t)n >= buflen)
         return 0;
 

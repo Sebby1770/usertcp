@@ -79,6 +79,14 @@ struct tcp_hdr {
 #define TCP_ACK 0x10
 #define TCP_URG 0x20
 
+/* TCP options (RFC 9293 §3.2). */
+#define TCPOPT_EOL  0
+#define TCPOPT_NOP  1
+#define TCPOPT_MSS  2
+#define TCPOPT_WS   3
+#define TCPOLEN_MSS 4
+#define TCPOLEN_WS  3
+
 /* ---- Pseudo-header for TCP/UDP checksums (RFC 793 §3.1) -------------- */
 struct pseudo_hdr {
     uint32_t src;

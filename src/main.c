@@ -57,6 +57,9 @@ static void usage(const char *argv0) {
             "  -v, --verbose       log TCP state and cwnd changes to stderr\n"
             "      --pcap PATH     write every rx/tx IPv4 packet to a pcap file\n"
             "      --delayed-ack   hold pure data ACKs ~40ms (demo; off by default)\n"
+            "      --wscale        advertise TCP window scale (shift %d)\n"
+            "      --nagle         enable Nagle coalescing of small sends\n"
+            "      --trace         record structured TCP events (GET /_admin/trace)\n"
             "\n"
             "Environment:\n"
             "  USERTCP_PCAP=PATH   same as --pcap PATH\n"
@@ -69,17 +72,21 @@ static void usage(const char *argv0) {
             "  ping %s                 ICMP echo\n"
             "  nc -u %s 7              UDP echo\n"
             "  nc %s 9999              TCP echo\n"
-            "  curl http://%s/         HTTP/1.0 page\n"
+            "  curl http://%s/         HTTP page (1.1 keep-alive supported)\n"
             "  curl http://%s/_admin/connections   live TCB dump\n"
-            "  curl http://%s/_admin/metrics       JSON metrics\n",
-            argv0, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP,
-            STACK_IP);
+            "  curl http://%s/_admin/metrics       JSON metrics\n"
+            "  curl http://%s/_admin/trace         event ring\n",
+            argv0, TCP_WSCALE_SHIFT, STACK_IP, STACK_IP, STACK_IP, STACK_IP,
+            STACK_IP, STACK_IP, STACK_IP, STACK_IP);
 }
 
 int main(int argc, char **argv) {
     char ifname[IFNAMSIZ] = {0};
     int verbose = 0;
     int delayed_ack = 0;
+    int window_scale = 0;
+    int nagle = 0;
+    int trace = 0;
     const char *pcap_path = getenv("USERTCP_PCAP");
 
     for (int i = 1; i < argc; i++) {
@@ -93,6 +100,18 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--delayed-ack") == 0) {
             delayed_ack = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--wscale") == 0) {
+            window_scale = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--nagle") == 0) {
+            nagle = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--trace") == 0) {
+            trace = 1;
             continue;
         }
         if (strcmp(argv[i], "--pcap") == 0) {
@@ -143,12 +162,17 @@ int main(int argc, char **argv) {
     stack_init(&stack, inet_addr(STACK_IP), tun_output, NULL);
     stack.verbose = verbose;
     stack.delayed_ack = delayed_ack;
+    stack.window_scale = window_scale;
+    stack.nagle = nagle;
+    stack.trace = trace;
     g_stack = &stack;
     apps_register(&stack);
 
-    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s\n", ifname, STACK_IP,
-            g_tun_fd, verbose ? " [verbose]" : "",
-            delayed_ack ? " [delayed-ack]" : "");
+    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s%s%s%s\n", ifname,
+            STACK_IP, g_tun_fd, verbose ? " [verbose]" : "",
+            delayed_ack ? " [delayed-ack]" : "",
+            window_scale ? " [wscale]" : "", nagle ? " [nagle]" : "",
+            trace ? " [trace]" : "");
 #if defined(__APPLE__)
     fprintf(stderr,
             "\n  in another terminal, bring the interface up:\n"
@@ -163,11 +187,13 @@ int main(int argc, char **argv) {
             "    ping %s                 # ICMP echo\n"
             "    nc -u %s 7              # UDP echo (type, see it bounce)\n"
             "    nc %s 9999              # TCP echo\n"
-            "    curl http://%s/         # HTTP/1.0 served by the stack\n"
+            "    curl http://%s/         # HTTP served by the stack\n"
             "    curl http://%s/_admin/connections  # live TCB dump\n"
             "    curl http://%s/_admin/metrics      # JSON metrics\n"
+            "    curl http://%s/_admin/trace        # event ring\n"
             "\n  Ctrl-C to quit.\n\n",
-            STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP);
+            STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP, STACK_IP,
+            STACK_IP);
 
     unsigned char buf[2048];
     struct pollfd pfd = {.fd = g_tun_fd, .events = POLLIN};

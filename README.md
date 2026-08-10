@@ -6,19 +6,21 @@ TCP implementation does, by writing one.
 
 **Status:** the stack answers `ping`, echoes UDP, completes the full TCP
 lifecycle (passive **and active** open → reliable data with **OOO
-reassembly** and **TCP Reno** → teardown with TIME_WAIT), and serves
-HTTP/1.0 — all framed by hand from the IP header up. Live state is
-exposed via `stack_dump`, `GET /_admin/connections`, and JSON
-`GET /_admin/metrics`. Everything below the TUN glue is unit-tested on
+reassembly**, **MSS / window-scale options**, **TCP Reno**, optional
+Nagle → teardown with TIME_WAIT), and serves **HTTP/1.1 keep-alive** —
+all framed by hand from the IP header up. Live state is exposed via
+`stack_dump`, JSON metrics, and a structured event ring
+(`GET /_admin/trace`). Everything below the TUN glue is unit-tested on
 the host without root.
 
 ```
 ping 10.0.0.2          # ICMP echo reply
 nc -u 10.0.0.2 7       # UDP echo
 nc 10.0.0.2 9999       # TCP echo
-curl http://10.0.0.2/  # HTTP/1.0 served straight off the stack
+curl http://10.0.0.2/  # HTTP served straight off the stack
 curl http://10.0.0.2/_admin/connections  # live TCB / cwnd dump
 curl http://10.0.0.2/_admin/metrics      # JSON metrics
+curl http://10.0.0.2/_admin/trace        # event ring
 ```
 
 The full project roadmap (12 milestones, ending in HTTPS) is in
@@ -31,12 +33,11 @@ The full project roadmap (12 milestones, ending in HTTPS) is in
 | **IPv4** | header parse + validation, checksum verify/generate, addressed-to-us filtering, fragment drop |
 | **ICMP** | echo request → echo reply (`ping` works) |
 | **UDP** | demux by port, pseudo-header checksum, echo server on port 7 |
-| **TCP** | passive open (SYN/SYN-ACK/ACK), **active open (`tcp_connect` / SYN_SENT)**, reliable data with sliding send window, **fixed OOO receive reassembly**, Go-Back-N retransmission, RFC 6298 RTO with Karn's algorithm, **Reno congestion control**, optional delayed ACK, full close, RST generation, multi-connection demux by 4-tuple |
-| **Apps** | TCP echo, HTTP/1.0 `GET` server, `/_admin/connections` dump, `/_admin/metrics` JSON |
-| **Obs** | per-conn + global counters, `stack_dump`, `stack_metrics_json`, optional pcap writer, `--verbose`, `--delayed-ack` |
+| **TCP** | passive + **active open**, sliding send window, **OOO reassembly**, **MSS option**, optional **window scale**, Go-Back-N + RTO (RFC 6298), **Reno**, optional delayed ACK / **Nagle**, **zero-window probe**, full close, RST, multi-connection demux |
+| **Apps** | TCP echo, **HTTP/1.1 keep-alive** `GET` server, admin endpoints |
+| **Obs** | counters, `stack_dump`, JSON metrics, **trace ring**, pcap, CLI flags |
 
-Not yet (see roadmap): SACK, window scaling, sockets-style `accept()`,
-IPv6, TLS.
+Not yet (see roadmap): SACK, sockets-style `accept()`, IPv6, TLS.
 
 ## TCP receive reassembly (M6)
 
@@ -77,6 +78,30 @@ Per-connection flight is limited by `min(cwnd, peer_rwnd)`:
 | ACK covers `recover` | leave recovery, `cwnd = ssthresh` |
 | RTO | `ssthresh = max(flight/2, 2·MSS)`, `cwnd = MSS`, exit recovery, exponential RTO backoff |
 
+## TCP options (MSS + window scale)
+
+Every SYN / SYN-ACK advertises **MSS = TCP_MSS** (1400). Peer MSS is
+parsed and stored as `peer_mss`; send chunks are capped to
+`min(TCP_MSS, peer_mss)`.
+
+**Window scale** is off by default (`stack->window_scale = 0`) for test
+compatibility. Enable with `usertcp --wscale`: we advertise shift
+`TCP_WSCALE_SHIFT` (6 → ×64). Scaling is applied only when both sides
+offer the option (RFC 7323); SYN windows are never scaled.
+`snd_wnd = wire_window << snd_wscale`.
+
+## Nagle
+
+Off by default. With `usertcp --nagle` (or `stack->nagle = 1`), a new
+partial segment (`< eff_mss`) is held while unacked data is in flight.
+Full-MSS chunks, retransmits, and FIN still go out immediately.
+
+## Zero-window probe
+
+When the peer advertises `rwnd = 0` and we still have unsent data, the
+stack sends a **1-byte probe**, then re-arms a ~1 s timer for further
+probes until the window opens. Counter: `zwp_probes`.
+
 ## Delayed ACK
 
 Off by default (`stack->delayed_ack = 0`) so host tests keep immediate
@@ -85,18 +110,29 @@ code): pure data ACKs are held ~40 ms, then flushed by `tcp_tick`.
 Out-of-order segments, FIN, and piggybacked data still ACK immediately.
 Counter: `delayed_acks`.
 
-## Observability (M11 lite)
+## HTTP keep-alive
+
+`GET` supports **HTTP/1.1** persistent connections (and HTTP/1.0 with
+`Connection: keep-alive`). The connection stays open for subsequent
+requests (capped at 100 per conn); `Connection: close` or HTTP/1.0
+without keep-alive still tears down after the response.
+
+## Observability (M11)
 
 - **Counters** on `struct stack`: `rx/tx_packets`, `rx/tx_bytes`,
   `retransmits`, `resets`, `dup_acks`, `fast_retransmits`, `rto_events`,
-  `delayed_acks`
-- **Per-connection**: `cwnd`, `ssthresh`, `dup_acks`, `bytes_sent/acked`,
-  `segs_sent/rexmit`, `max_cwnd_seen`
+  `delayed_acks`, `zwp_probes`
+- **Per-connection**: `cwnd`, `ssthresh`, `peer_mss`, `wscale`,
+  `bytes_sent/acked`, `segs_sent/rexmit`, `max_cwnd_seen`
 - **`stack_dump(s, FILE*)`** — text dump of counters + every active TCB
 - **`stack_metrics_json(s, buf, len)`** — compact JSON (no external lib)
+- **Trace ring** (`src/trace.{c,h}`): 64 structured events (STATE, CC,
+  RTO, ACK, REXMIT, OPT, ZWP). Enable with `--trace`; dump via
+  `stack_dump_trace` or `GET /_admin/trace`
 - **HTTP admin**:
   - `GET /_admin/connections` → `text/plain` dump
   - `GET /_admin/metrics` (or `/metrics`) → `application/json`
+  - `GET /_admin/trace` → event ring
 - **pcap**: `usertcp --pcap out.pcap` or `USERTCP_PCAP=out.pcap`
   (LINKTYPE_RAW / 101)
 - **verbose**: `usertcp -v` logs state transitions and cwnd changes
@@ -120,13 +156,14 @@ TUN or root.
 
 | File | Responsibility |
 |---|---|
-| `src/net.{h,c}` | wire-format structs, internet + pseudo-header checksums, 32-bit serial-number arithmetic |
-| `src/stack.{h,c}` | IPv4 parse/dispatch, ICMP echo, UDP, IP-send path, `stack_dump`, `stack_metrics_json` |
-| `src/tcp.{h,c}` | TCP state machine (passive + active open), OOO reassembly, Reno, RTO, delayed ACK |
-| `src/app.{h,c}` | demo apps: UDP echo, TCP echo, HTTP/1.0 + admin |
+| `src/net.{h,c}` | wire-format structs, TCP option kinds, checksums, seq arithmetic |
+| `src/stack.{h,c}` | IPv4 parse/dispatch, ICMP echo, UDP, IP-send path, dump/metrics |
+| `src/tcp.{h,c}` | TCP state machine, options, OOO, Reno, RTO, Nagle, ZWP, delayed ACK |
+| `src/trace.{h,c}` | fixed event ring + `stack_dump_trace` |
+| `src/app.{h,c}` | demo apps: UDP echo, TCP echo, HTTP/1.1 keep-alive + admin |
 | `src/pcap.{h,c}` | optional classic pcap writer |
 | `src/tun.{h,c}` | Linux + macOS TUN open/read/write |
-| `src/main.c` | event loop, CLI (`--verbose`, `--pcap`, `--delayed-ack`, `--help`) |
+| `src/main.c` | event loop, CLI (`--verbose`, `--pcap`, `--delayed-ack`, `--wscale`, `--nagle`, `--trace`) |
 | `tests/test_stack.c` | host-side protocol tests (no root) |
 
 ## Building
@@ -141,7 +178,7 @@ Only standard libc + POSIX. No external dependencies.
 ```sh
 ./usertcp --help
 ./usertcp -v --pcap /tmp/usertcp.pcap   # verbose + capture
-./usertcp --delayed-ack                 # demo delayed ACKs
+./usertcp --delayed-ack --wscale --nagle --trace
 ```
 
 ## Running

@@ -5,12 +5,14 @@
 
 #include "net.h"
 #include "stack.h"
+#include "trace.h"
 
 /* A from-scratch TCP implementation covering the connection lifecycle:
  * passive open (3-way handshake), active open (tcp_connect / SYN_SENT),
  * reliable ordered data transfer with a sliding send window, fixed OOO
  * receive reassembly, Go-Back-N retransmission, RFC 6298 RTO estimation,
- * optional delayed ACK, and the full close sequence including TIME_WAIT.
+ * optional delayed ACK / Nagle / window scaling, MSS option, zero-window
+ * probes, and the full close sequence including TIME_WAIT.
  *
  * Congestion control is TCP Reno (RFC 5681 / RFC 6582 recovery point):
  *   - IW = 10·MSS (RFC 6928)
@@ -20,7 +22,7 @@
  *   - RTO → ssthresh = max(flight/2, 2·MSS), cwnd = MSS, back to slow start
  * Effective send window is min(cwnd, peer rwnd).
  *
- * Learning limits: no SACK, no window scaling, no TCP options on the wire. */
+ * Learning limits: no SACK, no timestamps. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -54,12 +56,16 @@ const char *tcp_state_name(enum tcp_state st) {
 }
 
 static void tcp_set_state(struct tcp_conn *c, enum tcp_state st) {
-    if (c->stack && c->stack->verbose && c->state != st) {
+    if (c->state == st)
+        return;
+    if (c->stack && c->stack->verbose) {
         fprintf(stderr, "tcp %u:%u->%u:%u state %s -> %s\n",
                 ntohl(c->local_ip) & 0xff, c->local_port,
                 ntohl(c->remote_ip) & 0xff, c->remote_port,
                 tcp_state_name(c->state), tcp_state_name(st));
     }
+    trace_event(c->stack, c, TRACE_STATE, "%s->%s", tcp_state_name(c->state),
+                tcp_state_name(st));
     c->state = st;
 }
 
@@ -68,14 +74,96 @@ static void tcp_set_cwnd(struct tcp_conn *c, uint32_t new_cwnd, const char *why)
         new_cwnd = TCP_MSS;
     if (new_cwnd > CWND_CAP)
         new_cwnd = CWND_CAP;
-    if (c->stack && c->stack->verbose && c->cwnd != new_cwnd) {
+    if (c->cwnd == new_cwnd)
+        return;
+    if (c->stack && c->stack->verbose) {
         fprintf(stderr, "tcp %u:%u cwnd %u -> %u (%s) ssthresh=%u\n",
                 ntohl(c->local_ip) & 0xff, c->local_port, c->cwnd, new_cwnd,
                 why ? why : "", c->ssthresh);
     }
+    trace_event(c->stack, c, TRACE_CC, "cwnd %u->%u %s", c->cwnd, new_cwnd,
+                why ? why : "");
     c->cwnd = new_cwnd;
     if (c->cwnd > c->max_cwnd_seen)
         c->max_cwnd_seen = c->cwnd;
+}
+
+/* Effective per-segment data cap: min(TCP_MSS, peer_mss). */
+static size_t eff_mss(const struct tcp_conn *c) {
+    uint16_t m = c->peer_mss ? c->peer_mss : TCP_DEFAULT_PEER_MSS;
+    if (m > TCP_MSS)
+        m = TCP_MSS;
+    if (m == 0)
+        m = TCP_MSS;
+    return (size_t)m;
+}
+
+/* Wire window we advertise. SYN windows are never scaled (RFC 7323). */
+static uint16_t adv_window(const struct tcp_conn *c, int is_syn) {
+    uint32_t wnd = TCP_RCV_WND;
+    if (!is_syn && c->wscale_ok && c->rcv_wscale > 0)
+        wnd = TCP_RCV_WND >> c->rcv_wscale;
+    if (wnd > 65535u)
+        wnd = 65535u;
+    if (wnd == 0)
+        wnd = 1;
+    return (uint16_t)wnd;
+}
+
+/* Parse TCP options on SYN/SYN-ACK. Sets *got_mss / *got_ws. */
+static void parse_tcp_options(const uint8_t *opt, size_t optlen,
+                              uint16_t *mss_out, int *got_mss,
+                              uint8_t *wscale_out, int *got_ws) {
+    *got_mss = 0;
+    *got_ws = 0;
+    size_t i = 0;
+    while (i < optlen) {
+        uint8_t kind = opt[i];
+        if (kind == TCPOPT_EOL)
+            break;
+        if (kind == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (kind == TCPOPT_MSS && olen == TCPOLEN_MSS) {
+            *mss_out = (uint16_t)((opt[i + 2] << 8) | opt[i + 3]);
+            *got_mss = 1;
+        } else if (kind == TCPOPT_WS && olen == TCPOLEN_WS) {
+            *wscale_out = opt[i + 2];
+            if (*wscale_out > 14)
+                *wscale_out = 14;
+            *got_ws = 1;
+        }
+        i += olen;
+    }
+}
+
+/* Build option bytes for an outgoing SYN / SYN-ACK. Returns option length
+ * (multiple of 4, padded with NOP/EOL). Max 40. */
+static size_t build_syn_options(uint8_t *opt, size_t optcap, int offer_ws) {
+    size_t n = 0;
+    /* MSS */
+    if (n + TCPOLEN_MSS <= optcap) {
+        opt[n++] = TCPOPT_MSS;
+        opt[n++] = TCPOLEN_MSS;
+        opt[n++] = (uint8_t)(TCP_MSS >> 8);
+        opt[n++] = (uint8_t)(TCP_MSS & 0xff);
+    }
+    /* Window Scale */
+    if (offer_ws && n + TCPOLEN_WS <= optcap) {
+        opt[n++] = TCPOPT_WS;
+        opt[n++] = TCPOLEN_WS;
+        opt[n++] = TCP_WSCALE_SHIFT;
+    }
+    /* Pad to 4-byte boundary with NOP, then EOL if needed. */
+    while (n % 4 != 0 && n < optcap)
+        opt[n++] = TCPOPT_NOP;
+    return n;
 }
 
 static uint32_t flight_bytes(const struct tcp_conn *c) {
@@ -167,46 +255,70 @@ static uint16_t pick_ephemeral(struct stack *s) {
 
 /* ---- segment emission ----------------------------------------------- */
 
+/* Emit a segment. `opt`/`optlen` are only used on SYN/SYN-ACK (options
+ * live between the fixed header and the payload). */
 static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
-                       const uint8_t *data, size_t dlen, int is_rexmit) {
-    uint8_t seg[sizeof(struct tcp_hdr) + TCP_MSS];
-    if (dlen > TCP_MSS)
-        dlen = TCP_MSS;
+                       const uint8_t *data, size_t dlen, int is_rexmit,
+                       const uint8_t *opt, size_t optlen) {
+    uint8_t seg[sizeof(struct tcp_hdr) + 40 + TCP_MSS];
+    size_t mss_cap = eff_mss(c);
+    if (dlen > mss_cap)
+        dlen = mss_cap;
+    if (optlen > 40)
+        optlen = 40;
+    /* Options only legal with SYN (we never put them elsewhere). */
+    if (!(flags & TCP_SYN))
+        optlen = 0;
+    /* Pad option length to 4. */
+    size_t optpad = (optlen + 3u) & ~3u;
+    if (optpad > 40)
+        optpad = 40;
 
     /* Any segment that carries ACK (or SYN alone) retires a delayed ACK. */
     c->ack_pending = 0;
 
+    size_t hdr_len = sizeof(struct tcp_hdr) + optpad;
     struct tcp_hdr *t = (struct tcp_hdr *)seg;
-    memset(t, 0, sizeof(*t));
+    memset(t, 0, hdr_len);
     t->src_port = htons(c->local_port);
     t->dst_port = htons(c->remote_port);
     t->seq = htonl(seq);
     t->ack = htonl(c->rcv_nxt);
-    t->data_off = (uint8_t)(5 << 4); /* 20-byte header */
+    t->data_off = (uint8_t)((hdr_len / 4u) << 4);
     t->flags = flags;
-    t->window = htons(TCP_RCV_WND);
+    t->window = htons(adv_window(c, (flags & TCP_SYN) != 0));
     t->urg_ptr = 0;
+    if (optlen)
+        memcpy(seg + sizeof(*t), opt, optlen);
+    /* Remaining pad bytes already zeroed (NOP=1 is fine; 0=EOL also ok). */
     if (dlen)
-        memcpy(seg + sizeof(*t), data, dlen);
+        memcpy(seg + hdr_len, data, dlen);
 
     t->checksum = 0;
     uint16_t cs = l4_checksum(c->local_ip, c->remote_ip, IP_PROTO_TCP, seg,
-                              sizeof(*t) + dlen);
+                              hdr_len + dlen);
     t->checksum = htons(cs == 0 ? 0xffff : cs);
 
     c->segs_sent++;
     if (dlen)
         c->bytes_sent += dlen;
-    if (is_rexmit)
+    if (is_rexmit) {
         c->segs_rexmit++;
+        trace_event(c->stack, c, TRACE_REXMIT, "seq=%u dlen=%zu", seq, dlen);
+    }
 
-    stack_send_ip(c->stack, c->remote_ip, IP_PROTO_TCP, seg,
-                  sizeof(*t) + dlen);
+    stack_send_ip(c->stack, c->remote_ip, IP_PROTO_TCP, seg, hdr_len + dlen);
+}
+
+/* Convenience: no options. */
+static void tcp_output_data(struct tcp_conn *c, uint32_t seq, uint8_t flags,
+                            const uint8_t *data, size_t dlen, int is_rexmit) {
+    tcp_output(c, seq, flags, data, dlen, is_rexmit, NULL, 0);
 }
 
 /* Immediate pure ACK (OOO, FIN, or delayed-ACK flush). */
 static void tcp_send_ack_now(struct tcp_conn *c) {
-    tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
+    tcp_output_data(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
 }
 
 /* Schedule a delayed ACK when enabled; otherwise ACK immediately. */
@@ -295,10 +407,13 @@ static void rtt_sample(struct tcp_conn *c, uint32_t now_ms) {
  * retransmission — the caller rewinds snd_nxt to snd_una and calls back
  * in. Flight is limited by min(cwnd, peer rwnd) once past the handshake. */
 static void tcp_send_pending(struct tcp_conn *c) {
+    size_t mss = eff_mss(c);
+
     for (;;) {
         uint32_t p = c->snd_nxt;
         /* Peer rwnd; treat zero as a 1-byte probe opportunity. */
-        uint32_t rwnd = c->snd_wnd ? c->snd_wnd : 1;
+        int zero_wnd = (c->snd_wnd == 0);
+        uint32_t rwnd = zero_wnd ? 1 : c->snd_wnd;
         /* Handshake control segments are not subject to cwnd. */
         uint32_t flight_limit;
         if ((c->state == TCP_SYN_RCVD || c->state == TCP_SYN_SENT) &&
@@ -313,38 +428,78 @@ static void tcp_send_pending(struct tcp_conn *c) {
          * bridged in-process) sees a consistent sequence space. */
         if (c->state == TCP_SYN_SENT && p == c->iss) {
             int is_rexmit = seq_lt(p, c->snd_max);
+            uint8_t opt[40];
+            int offer_ws = c->stack->window_scale;
+            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws);
+            /* Remember what we offered so negotiation can complete later. */
+            if (offer_ws)
+                c->rcv_wscale = TCP_WSCALE_SHIFT;
             c->snd_nxt = c->iss + 1;
             if (seq_gt(c->snd_nxt, c->snd_max))
                 c->snd_max = c->snd_nxt;
             rto_arm(c);
-            tcp_output(c, c->iss, TCP_SYN, NULL, 0, is_rexmit);
+            tcp_output(c, c->iss, TCP_SYN, NULL, 0, is_rexmit, opt, optlen);
             continue;
         }
 
         /* Passive open: SYN-ACK. */
         if (c->state == TCP_SYN_RCVD && p == c->iss) {
             int is_rexmit = seq_lt(p, c->snd_max);
+            uint8_t opt[40];
+            /* Offer WS on SYN-ACK only if we support it (and preferably peer
+             * did too — we still emit so both sides can see the option). */
+            int offer_ws = c->stack->window_scale;
+            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws);
+            if (offer_ws)
+                c->rcv_wscale = TCP_WSCALE_SHIFT;
             c->snd_nxt = c->iss + 1;
             if (seq_gt(c->snd_nxt, c->snd_max))
                 c->snd_max = c->snd_nxt;
             rto_arm(c);
-            tcp_output(c, c->iss, TCP_SYN | TCP_ACK, NULL, 0, is_rexmit);
+            tcp_output(c, c->iss, TCP_SYN | TCP_ACK, NULL, 0, is_rexmit, opt,
+                       optlen);
             continue;
         }
 
         uint32_t data_end = c->snd_data_seq + (uint32_t)c->sndbuf_len;
         if (seq_lt(p, data_end)) { /* unsent or to-retransmit data at p */
+            int is_rexmit = seq_lt(p, c->snd_max);
+
+            /* Zero window: probe with 1 byte on first sighting or when the
+             * ZWP timer forces it; otherwise wait (no 1-byte spin). */
+            if (zero_wnd && !is_rexmit) {
+                if (c->snd_una != c->snd_nxt)
+                    break; /* probe already in flight */
+                if (!c->zwp_force) {
+                    if (!c->zwp_running) {
+                        /* Start of a zero-window episode → probe now. */
+                        c->zwp_force = 1;
+                    } else {
+                        break; /* waiting for timer */
+                    }
+                }
+            }
+
             if (seq_ge(p, win_end))
-                break; /* window closed */
+                break;
             size_t off = (size_t)(p - c->snd_data_seq);
             size_t avail = c->sndbuf_len - off;
             size_t room = (size_t)(win_end - p);
             size_t chunk = avail < room ? avail : room;
-            if (chunk > TCP_MSS)
-                chunk = TCP_MSS;
+            if (chunk > mss)
+                chunk = mss;
+            if (zero_wnd && chunk > 1)
+                chunk = 1;
             if (chunk == 0)
                 break;
-            int is_rexmit = seq_lt(p, c->snd_max);
+
+            /* Nagle: hold a partial new segment if unacked data is in flight
+             * (unless FIN is queued, or this is a retransmit / full MSS). */
+            if (c->stack->nagle && !is_rexmit && !c->fin_queued &&
+                chunk < mss && c->snd_una != c->snd_nxt) {
+                break;
+            }
+
             c->snd_nxt = p + (uint32_t)chunk;
             if (seq_gt(c->snd_nxt, c->snd_max))
                 c->snd_max = c->snd_nxt;
@@ -354,8 +509,16 @@ static void tcp_send_pending(struct tcp_conn *c) {
                 c->rtt_start_ms = c->stack->now_ms;
             }
             rto_arm(c);
-            tcp_output(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off, chunk,
-                       is_rexmit);
+            if (zero_wnd) {
+                c->zwp_force = 0;
+                /* Schedule next probe if peer stays closed. */
+                c->zwp_running = 1;
+                c->zwp_deadline_ms = c->stack->now_ms + TCP_ZWP_MS;
+                c->stack->zwp_probes++;
+                trace_event(c->stack, c, TRACE_ZWP, "1-byte probe seq=%u", p);
+            }
+            tcp_output_data(c, p, TCP_ACK | TCP_PSH, c->sndbuf + off, chunk,
+                            is_rexmit);
             continue;
         }
 
@@ -371,7 +534,7 @@ static void tcp_send_pending(struct tcp_conn *c) {
             if (seq_gt(c->snd_nxt, c->snd_max))
                 c->snd_max = c->snd_nxt;
             rto_arm(c);
-            tcp_output(c, p, TCP_ACK | TCP_FIN, NULL, 0, is_rexmit);
+            tcp_output_data(c, p, TCP_ACK | TCP_FIN, NULL, 0, is_rexmit);
             continue;
         }
 
@@ -435,6 +598,10 @@ struct tcp_conn *tcp_connect(struct stack *s, uint32_t remote_ip,
     c->snd_wnd = TCP_RCV_WND; /* optimistic until SYN-ACK updates it */
     c->rcv_nxt = 0;
     c->irs = 0;
+    c->peer_mss = TCP_DEFAULT_PEER_MSS;
+    c->snd_wscale = 0;
+    c->rcv_wscale = 0;
+    c->wscale_ok = 0;
     c->rto_ms = RTO_INITIAL_MS;
     cc_init(c);
     tcp_set_state(c, TCP_SYN_SENT);
@@ -669,10 +836,41 @@ static void deliver_segment(struct tcp_conn *c, uint8_t flags, uint32_t seq,
     }
 }
 
+/* Apply peer window from the wire. SYN segments carry an unscaled window. */
+static void apply_peer_window(struct tcp_conn *c, uint32_t wire_wnd,
+                              int is_syn_seg) {
+    if (is_syn_seg || !c->wscale_ok || c->snd_wscale == 0)
+        c->snd_wnd = wire_wnd;
+    else
+        c->snd_wnd = wire_wnd << c->snd_wscale;
+    if (c->snd_wnd > 0) {
+        c->zwp_running = 0;
+        c->zwp_force = 0;
+    }
+}
+
+/* Finalize window-scale negotiation once both sides' offers are known. */
+static void finish_wscale(struct tcp_conn *c, int peer_offered_ws,
+                          uint8_t peer_scale) {
+    int we_offer = c->stack->window_scale;
+    if (we_offer && peer_offered_ws) {
+        c->wscale_ok = 1;
+        c->rcv_wscale = TCP_WSCALE_SHIFT;
+        c->snd_wscale = peer_scale;
+        trace_event(c->stack, c, TRACE_OPT, "wscale ok snd=%u rcv=%u",
+                    c->snd_wscale, c->rcv_wscale);
+    } else {
+        c->wscale_ok = 0;
+        c->snd_wscale = 0;
+        c->rcv_wscale = 0;
+    }
+}
+
 /* SYN_SENT input (RFC 9293 §3.10.7.3, simplified). */
 static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
                                      uint32_t ack, uint8_t flags, uint32_t wnd,
-                                     const uint8_t *data, size_t dlen) {
+                                     const uint8_t *data, size_t dlen,
+                                     const uint8_t *opt, size_t optlen) {
     (void)data;
     (void)dlen;
 
@@ -689,12 +887,26 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
     if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
         if (!ack_ok) {
             /* Unacceptable ACK: reset the peer. */
-            tcp_output(c, ack, TCP_RST, NULL, 0, 0);
+            tcp_output_data(c, ack, TCP_RST, NULL, 0, 0);
             return;
         }
+
+        uint16_t peer_mss = 0;
+        uint8_t peer_ws = 0;
+        int got_mss = 0, got_ws = 0;
+        if (optlen)
+            parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
+                              &got_ws);
+        if (got_mss && peer_mss > 0) {
+            c->peer_mss = peer_mss;
+            trace_event(c->stack, c, TRACE_OPT, "peer_mss=%u", peer_mss);
+        }
+        finish_wscale(c, got_ws, peer_ws);
+
         c->irs = seq;
         c->rcv_nxt = seq + 1;
-        c->snd_wnd = wnd;
+        /* SYN window is never scaled. */
+        apply_peer_window(c, wnd, 1);
 
         int syn_acked = 0, fin_acked = 0;
         ack_update(c, ack, &syn_acked, &fin_acked);
@@ -719,9 +931,10 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
 
 static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                             uint8_t flags, uint32_t wnd, const uint8_t *data,
-                            size_t dlen) {
+                            size_t dlen, const uint8_t *opt, size_t optlen) {
     if (c->state == TCP_SYN_SENT) {
-        segment_arrives_syn_sent(c, seq, ack, flags, wnd, data, dlen);
+        segment_arrives_syn_sent(c, seq, ack, flags, wnd, data, dlen, opt,
+                                 optlen);
         return;
     }
 
@@ -752,7 +965,7 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
             int advanced = seq_gt(ack, c->snd_una);
             if (advanced)
                 ack_update(c, ack, &syn_acked, &fin_acked);
-            c->snd_wnd = wnd;
+            apply_peer_window(c, wnd, 0);
 
             if (advanced && c->rtt_timing && seq_ge(ack, c->rtt_seq)) {
                 rtt_sample(c, c->stack->now_ms);
@@ -763,6 +976,10 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                 rto_stop(c);
             else if (advanced)
                 rto_arm(c); /* fresh data acked: restart timer */
+
+            if (advanced)
+                trace_event(c->stack, c, TRACE_ACK, "ack=%u wnd=%u flight=%u",
+                            ack, c->snd_wnd, flight_bytes(c));
 
             /* State transitions driven by what just got acknowledged.
              * Done before congestion control so the handshake ACK does
@@ -834,6 +1051,10 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
     uint32_t seq = ntohl(th->seq);
     uint32_t ack = ntohl(th->ack);
     uint32_t wnd = ntohs(th->window);
+    const uint8_t *opt = seg + sizeof(struct tcp_hdr);
+    size_t optlen = doff > sizeof(struct tcp_hdr)
+                        ? doff - sizeof(struct tcp_hdr)
+                        : 0;
     const uint8_t *data = seg + doff;
     size_t dlen = len - doff;
     uint16_t sport = ntohs(th->src_port);
@@ -841,7 +1062,7 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
 
     struct tcp_conn *c = conn_find(s, src, sport, dport);
     if (c) {
-        segment_arrives(c, seq, ack, flags, wnd, data, dlen);
+        segment_arrives(c, seq, ack, flags, wnd, data, dlen, opt, optlen);
         return;
     }
 
@@ -877,7 +1098,27 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
         c->snd_nxt = c->iss;
         c->snd_max = c->iss;
         c->snd_data_seq = c->iss + 1;
-        c->snd_wnd = wnd;
+        c->peer_mss = TCP_DEFAULT_PEER_MSS;
+        c->snd_wscale = 0;
+        c->rcv_wscale = 0;
+        c->wscale_ok = 0;
+
+        /* Parse SYN options before emitting SYN-ACK. */
+        uint16_t peer_mss = 0;
+        uint8_t peer_ws = 0;
+        int got_mss = 0, got_ws = 0;
+        if (optlen)
+            parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
+                              &got_ws);
+        if (got_mss && peer_mss > 0) {
+            c->peer_mss = peer_mss;
+            trace_event(s, c, TRACE_OPT, "peer_mss=%u", peer_mss);
+        }
+        /* Record peer scale; finalize when we also offer on SYN-ACK. */
+        finish_wscale(c, got_ws, peer_ws);
+        /* SYN window is never scaled. */
+        apply_peer_window(c, wnd, 1);
+
         c->rto_ms = RTO_INITIAL_MS;
         cc_init(c);
         tcp_send_pending(c); /* emits SYN-ACK */
@@ -906,8 +1147,17 @@ void tcp_tick(struct stack *s, uint32_t now_ms) {
         if (c->ack_pending &&
             (int32_t)(now_ms - c->ack_deadline_ms) >= 0) {
             c->ack_pending = 0;
-            tcp_output(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
+            tcp_output_data(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
             s->delayed_acks++;
+        }
+
+        /* Zero-window probe timer → authorize one 1-byte probe. */
+        if (c->zwp_running && c->snd_wnd == 0 &&
+            (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT) &&
+            (int32_t)(now_ms - c->zwp_deadline_ms) >= 0) {
+            c->zwp_running = 0;
+            c->zwp_force = 1;
+            tcp_send_pending(c);
         }
 
         if (c->rto_running && (int32_t)(now_ms - c->rto_deadline_ms) >= 0) {
@@ -917,6 +1167,10 @@ void tcp_tick(struct stack *s, uint32_t now_ms) {
              * SYN/SYN-ACK via the same rewind path without touching cwnd. */
             if (c->state != TCP_SYN_SENT && c->state != TCP_SYN_RCVD)
                 cc_on_rto(c); /* also increments s->rto_events */
+            else
+                trace_event(s, c, TRACE_RTO, "handshake retransmit");
+            if (c->state != TCP_SYN_SENT && c->state != TCP_SYN_RCVD)
+                trace_event(s, c, TRACE_RTO, "rto cwnd=%u", c->cwnd);
             c->rto_ms = c->rto_ms * 2;
             if (c->rto_ms > RTO_MAX_MS)
                 c->rto_ms = RTO_MAX_MS;

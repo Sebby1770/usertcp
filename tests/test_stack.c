@@ -1016,6 +1016,421 @@ static void test_admin_metrics_http(struct stack *s) {
     CHECK(found_json, "metrics body contains counter fields");
 }
 
+/* ---- v0.4: MSS option, window scale, Nagle, keep-alive, trace -------- */
+
+/* Build a TCP segment with optional option bytes after the fixed header. */
+static size_t build_tcp_opts(uint32_t seq, uint32_t ack, uint8_t flags,
+                             uint16_t sport, uint16_t dport,
+                             const uint8_t *opts, size_t optlen,
+                             const uint8_t *data, size_t dlen, uint8_t *out) {
+    size_t optpad = (optlen + 3u) & ~3u;
+    size_t hdr = sizeof(struct tcp_hdr) + optpad;
+    struct tcp_hdr *t = (struct tcp_hdr *)out;
+    memset(t, 0, hdr);
+    t->src_port = htons(sport);
+    t->dst_port = htons(dport);
+    t->seq = htonl(seq);
+    t->ack = htonl(ack);
+    t->data_off = (uint8_t)((hdr / 4u) << 4);
+    t->flags = flags;
+    t->window = htons(65535);
+    if (optlen)
+        memcpy(out + sizeof(*t), opts, optlen);
+    if (dlen)
+        memcpy(out + hdr, data, dlen);
+    t->checksum = 0;
+    uint16_t cs =
+        l4_checksum(g_peer, g_local, IP_PROTO_TCP, out, hdr + dlen);
+    t->checksum = htons(cs == 0 ? 0xffff : cs);
+    return hdr + dlen;
+}
+
+/* True if option list contains kind/len/value for MSS. */
+static int opts_have_mss(const uint8_t *opt, size_t optlen, uint16_t *mss_out) {
+    size_t i = 0;
+    while (i < optlen) {
+        if (opt[i] == TCPOPT_EOL)
+            break;
+        if (opt[i] == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (opt[i] == TCPOPT_MSS && olen == TCPOLEN_MSS) {
+            if (mss_out)
+                *mss_out = (uint16_t)((opt[i + 2] << 8) | opt[i + 3]);
+            return 1;
+        }
+        i += olen;
+    }
+    return 0;
+}
+
+static int opts_have_ws(const uint8_t *opt, size_t optlen, uint8_t *scale_out) {
+    size_t i = 0;
+    while (i < optlen) {
+        if (opt[i] == TCPOPT_EOL)
+            break;
+        if (opt[i] == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (opt[i] == TCPOPT_WS && olen == TCPOLEN_WS) {
+            if (scale_out)
+                *scale_out = opt[i + 2];
+            return 1;
+        }
+        i += olen;
+    }
+    return 0;
+}
+
+static void test_mss_option(struct stack *s) {
+    printf("test_mss_option\n");
+    uint16_t cport = 53001;
+    uint32_t client_isn = 20000;
+    uint8_t seg[128], pkt[256];
+
+    /* Client SYN with MSS 1200. */
+    uint8_t opts[8] = {TCPOPT_MSS, TCPOLEN_MSS, 0x04, 0xb0 /* 1200 */,
+                       TCPOPT_NOP, TCPOPT_NOP, TCPOPT_NOP, TCPOPT_NOP};
+    cap_reset();
+    size_t sl = build_tcp_opts(client_isn, 0, TCP_SYN, cport, APP_TCP_ECHO_PORT,
+                               opts, 4, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "SYN-ACK for MSS test");
+    if (idx < 0)
+        return;
+
+    struct tcp_hdr *sa = cap_tcp(idx);
+    CHECK((sa->flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK),
+          "reply is SYN-ACK");
+    size_t doff = TCP_DATA_OFFSET(sa);
+    CHECK(doff > sizeof(struct tcp_hdr), "SYN-ACK carries options");
+    const uint8_t *opt = (const uint8_t *)sa + sizeof(struct tcp_hdr);
+    size_t optlen = doff - sizeof(struct tcp_hdr);
+    uint16_t adv_mss = 0;
+    CHECK(opts_have_mss(opt, optlen, &adv_mss), "SYN-ACK advertises MSS");
+    CHECK(adv_mss == TCP_MSS, "advertised MSS is TCP_MSS");
+
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "conn exists after SYN");
+    if (!c)
+        return;
+    CHECK(c->peer_mss == 1200, "peer_mss stored from client SYN");
+
+    /* Complete handshake so conn is ESTABLISHED. */
+    uint32_t sisn = ntohl(sa->seq);
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_TCP_ECHO_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "ESTABLISHED after ACK");
+}
+
+static void test_window_scale(struct stack *s) {
+    printf("test_window_scale\n");
+    int saved = s->window_scale;
+    s->window_scale = 1;
+
+    uint16_t cport = 53002;
+    uint32_t client_isn = 21000;
+    uint8_t seg[128], pkt[256];
+
+    /* Client SYN with MSS + WS scale 7. */
+    uint8_t opts[8] = {
+        TCPOPT_MSS, TCPOLEN_MSS, (uint8_t)(TCP_MSS >> 8), (uint8_t)TCP_MSS,
+        TCPOPT_WS,  TCPOLEN_WS,  7, TCPOPT_NOP};
+    cap_reset();
+    size_t sl = build_tcp_opts(client_isn, 0, TCP_SYN, cport, APP_TCP_ECHO_PORT,
+                               opts, 7, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "SYN-ACK for wscale test");
+    if (idx < 0) {
+        s->window_scale = saved;
+        return;
+    }
+    struct tcp_hdr *sa = cap_tcp(idx);
+    size_t doff = TCP_DATA_OFFSET(sa);
+    const uint8_t *opt = (const uint8_t *)sa + sizeof(struct tcp_hdr);
+    size_t optlen = doff - sizeof(struct tcp_hdr);
+    uint8_t our_scale = 0;
+    CHECK(opts_have_ws(opt, optlen, &our_scale), "SYN-ACK advertises WS");
+    CHECK(our_scale == TCP_WSCALE_SHIFT, "our scale is TCP_WSCALE_SHIFT");
+
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "conn after SYN with WS");
+    if (!c) {
+        s->window_scale = saved;
+        return;
+    }
+    CHECK(c->wscale_ok, "window scale negotiated");
+    CHECK(c->snd_wscale == 7, "snd_wscale = peer scale 7");
+    CHECK(c->rcv_wscale == TCP_WSCALE_SHIFT, "rcv_wscale = our shift");
+
+    uint32_t sisn = ntohl(sa->seq);
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_TCP_ECHO_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    /* Peer advertises wire window 1000 with scale 7 → 1000 << 7. */
+    cap_reset();
+    /* Craft ACK with window 1000. */
+    {
+        struct tcp_hdr *t = (struct tcp_hdr *)seg;
+        memset(t, 0, sizeof(*t));
+        t->src_port = htons(cport);
+        t->dst_port = htons(APP_TCP_ECHO_PORT);
+        t->seq = htonl(client_isn + 1);
+        t->ack = htonl(sisn + 1);
+        t->data_off = (uint8_t)(5 << 4);
+        t->flags = TCP_ACK;
+        t->window = htons(1000);
+        t->checksum = 0;
+        uint16_t cs = l4_checksum(g_peer, g_local, IP_PROTO_TCP, seg, sizeof(*t));
+        t->checksum = htons(cs == 0 ? 0xffff : cs);
+        stack_input(s, pkt,
+                    build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sizeof(*t),
+                             pkt));
+    }
+    CHECK(c->snd_wnd == (1000u << 7), "snd_wnd scaled by peer wscale");
+
+    s->window_scale = saved;
+}
+
+static void test_nagle(struct stack *s) {
+    printf("test_nagle\n");
+    int saved = s->nagle;
+    s->nagle = 1;
+
+    uint16_t cport = 53003;
+    uint32_t client_isn = 22000;
+    uint32_t sisn = do_handshake(s, cport, client_isn);
+    CHECK(sisn != 0, "handshake for nagle");
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "nagle conn");
+    if (!c) {
+        s->nagle = saved;
+        return;
+    }
+
+    /* First small write: nothing in flight → should send. */
+    cap_reset();
+    const char *a = "abc";
+    CHECK(tcp_send(c, a, 3) == 3, "first small send accepted");
+    int segs = 0;
+    for (int i = 0; i < cap_count; i++)
+        if (cap_tcp_dlen(i) > 0)
+            segs++;
+    CHECK(segs == 1, "first small segment emitted (no unacked yet)");
+    CHECK(c->snd_una != c->snd_nxt, "data in flight");
+
+    /* Second small write while unacked: Nagle holds. */
+    cap_reset();
+    const char *b = "def";
+    CHECK(tcp_send(c, b, 3) == 3, "second small send queued");
+    segs = 0;
+    for (int i = 0; i < cap_count; i++)
+        if (cap_tcp_dlen(i) > 0)
+            segs++;
+    CHECK(segs == 0, "Nagle holds second small segment");
+    CHECK(c->sndbuf_len >= 6, "both writes still in send buffer");
+
+    /* ACK first segment → Nagle releases remaining. */
+    uint32_t ack_to = c->snd_una + 3; /* first 3 bytes */
+    /* Find actual first data seq. */
+    uint32_t first_seq = c->snd_data_seq;
+    ack_to = first_seq + 3;
+    cap_reset();
+    uint8_t seg[64], pkt[128];
+    size_t sl = build_tcp(client_isn + 1, ack_to, TCP_ACK, cport,
+                          APP_TCP_ECHO_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    segs = 0;
+    for (int i = 0; i < cap_count; i++)
+        if (cap_tcp_dlen(i) > 0)
+            segs++;
+    CHECK(segs >= 1, "Nagle flushes after ACK");
+
+    s->nagle = saved;
+}
+
+static void test_http_keepalive(struct stack *s) {
+    printf("test_http_keepalive\n");
+    uint16_t cport = 53004;
+    uint32_t client_isn = 23000;
+    uint8_t seg[1024], pkt[2048];
+
+    cap_reset();
+    size_t sl =
+        build_tcp(client_isn, 0, TCP_SYN, cport, APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "keep-alive SYN-ACK");
+    if (idx < 0)
+        return;
+    uint32_t sisn = ntohl(cap_tcp(idx)->seq);
+
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_HTTP_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL, "HTTP conn for keep-alive");
+    if (!c)
+        return;
+
+    const char *req1 =
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK | TCP_PSH, cport,
+                   APP_HTTP_PORT, (const uint8_t *)req1, strlen(req1), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    int saw_ka = 0, saw_fin = 0;
+    size_t resp1_bytes = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct tcp_hdr *t = cap_tcp(i);
+        if (t->flags & TCP_FIN)
+            saw_fin = 1;
+        size_t dl = cap_tcp_dlen(i);
+        if (dl) {
+            resp1_bytes += dl;
+            struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+            size_t hl = IPV4_HDR_LEN(ip);
+            char tmp[2048];
+            size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+            memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+            tmp[n] = '\0';
+            if (strstr(tmp, "keep-alive") || strstr(tmp, "HTTP/1.1"))
+                saw_ka = 1;
+        }
+    }
+    CHECK(saw_ka, "response advertises keep-alive / HTTP/1.1");
+    CHECK(!saw_fin, "server did not FIN after first keep-alive response");
+    CHECK(c->state == TCP_ESTABLISHED, "still ESTABLISHED after first GET");
+    CHECK(resp1_bytes > 0, "first response has payload");
+
+    /* ACK the first response fully so send buffer drains. */
+    uint32_t ack_point = c->snd_nxt;
+    cap_reset();
+    sl = build_tcp(client_isn + 1 + strlen(req1), ack_point, TCP_ACK, cport,
+                   APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    /* Second request on the same connection. */
+    const char *req2 = "GET /_admin/metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    uint32_t seq2 = client_isn + 1 + (uint32_t)strlen(req1);
+    cap_reset();
+    sl = build_tcp(seq2, ack_point, TCP_ACK | TCP_PSH, cport, APP_HTTP_PORT,
+                   (const uint8_t *)req2, strlen(req2), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    int found_metrics = 0;
+    saw_fin = 0;
+    for (int i = 0; i < cap_count; i++) {
+        if (cap_tcp(i)->flags & TCP_FIN)
+            saw_fin = 1;
+        size_t dl = cap_tcp_dlen(i);
+        if (dl == 0)
+            continue;
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        size_t hl = IPV4_HDR_LEN(ip);
+        struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+        char tmp[4096];
+        size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+        memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+        tmp[n] = '\0';
+        if (strstr(tmp, "rx_packets") || strstr(tmp, "application/json"))
+            found_metrics = 1;
+    }
+    CHECK(found_metrics, "second GET on keep-alive conn returned metrics");
+    CHECK(c->state == TCP_ESTABLISHED, "still ESTABLISHED after second GET");
+    CHECK(!saw_fin, "no FIN on second keep-alive response either");
+}
+
+static void test_trace_ring(struct stack *s) {
+    printf("test_trace_ring\n");
+    int saved = s->trace;
+    s->trace = 1;
+    /* Clear ring by resetting count (events may be stale). */
+    s->trace_count = 0;
+    s->trace_head = 0;
+
+    uint16_t cport = 53005;
+    uint32_t client_isn = 24000;
+    uint32_t sisn = do_handshake(s, cport, client_isn);
+    CHECK(sisn != 0, "handshake for trace");
+    CHECK(s->trace_count > 0, "trace non-empty after handshake traffic");
+
+    char buf[4096];
+    memset(buf, 0, sizeof(buf));
+    FILE *f = fmemopen(buf, sizeof(buf) - 1, "w");
+    CHECK(f != NULL, "fmemopen for trace dump");
+    if (f) {
+        stack_dump_trace(s, f);
+        fclose(f);
+    }
+    CHECK(strstr(buf, "usertcp trace") != NULL, "trace dump header");
+    CHECK(strstr(buf, "STATE") != NULL, "trace contains STATE events");
+
+    /* Admin HTTP endpoint. */
+    uint16_t cport2 = 53006;
+    uint32_t cisn2 = 25000;
+    uint8_t seg[512], pkt[1024];
+    cap_reset();
+    size_t sl =
+        build_tcp(cisn2, 0, TCP_SYN, cport2, APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "trace admin SYN-ACK");
+    if (idx >= 0) {
+        uint32_t sisn2 = ntohl(cap_tcp(idx)->seq);
+        cap_reset();
+        sl = build_tcp(cisn2 + 1, sisn2 + 1, TCP_ACK, cport2, APP_HTTP_PORT,
+                       NULL, 0, seg);
+        stack_input(s, pkt,
+                    build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+        const char *req = "GET /_admin/trace HTTP/1.0\r\n\r\n";
+        cap_reset();
+        sl = build_tcp(cisn2 + 1, sisn2 + 1, TCP_ACK | TCP_PSH, cport2,
+                       APP_HTTP_PORT, (const uint8_t *)req, strlen(req), seg);
+        stack_input(s, pkt,
+                    build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+        int found = 0;
+        for (int i = 0; i < cap_count; i++) {
+            size_t dl = cap_tcp_dlen(i);
+            if (!dl)
+                continue;
+            struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+            size_t hl = IPV4_HDR_LEN(ip);
+            struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+            char tmp[4096];
+            size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+            memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+            tmp[n] = '\0';
+            if (strstr(tmp, "trace") || strstr(tmp, "STATE"))
+                found = 1;
+        }
+        CHECK(found, "GET /_admin/trace returned event dump");
+    }
+
+    s->trace = saved;
+}
+
 int main(void) {
     g_local = inet_addr("10.0.0.2");
     g_peer = inet_addr("10.0.0.1");
@@ -1051,6 +1466,12 @@ int main(void) {
     test_delayed_ack(&s);
     test_metrics_json(&s);
     test_admin_metrics_http(&s);
+
+    test_mss_option(&s);
+    test_window_scale(&s);
+    test_nagle(&s);
+    test_http_keepalive(&s);
+    test_trace_ring(&s);
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

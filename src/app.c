@@ -6,6 +6,7 @@
 
 #include "stack.h"
 #include "tcp.h"
+#include "trace.h"
 
 /* ---- UDP echo (port 7) ---------------------------------------------- */
 static void udp_echo(struct stack *s, uint32_t src_ip, uint16_t src_port,
@@ -22,7 +23,7 @@ static void tcp_echo_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
     tcp_send(c, data, len);
 }
 
-/* ---- HTTP/1.0 (port 80) --------------------------------------------- *
+/* ---- HTTP/1.0 + keep-alive HTTP/1.1 (port 80) ----------------------- *
  *
  * Accumulate request bytes until the blank line that ends the headers,
  * then dispatch on the request-target:
@@ -30,13 +31,17 @@ static void tcp_echo_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
  *   GET /_admin/connections   → text/plain stack_dump
  *   GET /_admin/metrics       → application/json counters + per-conn
  *   GET /metrics              → same as /_admin/metrics
- * Per-connection state comes from a fixed pool so the app stays
- * allocation-free. */
+ *   GET /_admin/trace         → text/plain event ring
+ * Keep-alive: HTTP/1.1 default, or Connection: keep-alive. Cap 100
+ * requests per connection. Per-connection state from a fixed pool. */
+#define HTTP_MAX_REQS_PER_CONN 100
+
 struct http_state {
     int    used;
     char   buf[2048];
     size_t len;
-    int    responded;
+    int    responded; /* current request already answered */
+    int    req_count; /* total requests handled on this conn */
 };
 static struct http_state http_pool[TCP_MAX_CONNS];
 
@@ -71,21 +76,103 @@ static int http_path_is(const char *req, size_t len, const char *path) {
     return next == ' ' || next == '?' || next == '\r' || next == '\n';
 }
 
+/* True if request asks for HTTP/1.1 (case-sensitive on major version). */
+static int http_is_11(const char *req, size_t len) {
+    /* Look for "HTTP/1.1" on the request line. */
+    const char *end = memmem(req, len, "\r\n", 2);
+    size_t line = end ? (size_t)(end - req) : len;
+    return memmem(req, line, "HTTP/1.1", 8) != NULL;
+}
+
+/* Connection: close / keep-alive header (case-insensitive value match). */
+static int http_header_has(const char *req, size_t len, const char *name,
+                           const char *value) {
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(value);
+    const char *p = req;
+    const char *end = req + len;
+    while (p < end) {
+        const char *nl = memmem(p, (size_t)(end - p), "\r\n", 2);
+        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (line_len == 0)
+            break;
+        if (line_len >= nlen + 1 + vlen) {
+            /* Case-insensitive header name match. */
+            int name_ok = 1;
+            for (size_t i = 0; i < nlen; i++) {
+                char a = p[i], b = name[i];
+                if (a >= 'A' && a <= 'Z')
+                    a = (char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z')
+                    b = (char)(b - 'A' + 'a');
+                if (a != b) {
+                    name_ok = 0;
+                    break;
+                }
+            }
+            if (name_ok && p[nlen] == ':') {
+                /* Skip optional whitespace after colon. */
+                size_t j = nlen + 1;
+                while (j < line_len && (p[j] == ' ' || p[j] == '\t'))
+                    j++;
+                if (j + vlen <= line_len) {
+                    int val_ok = 1;
+                    for (size_t i = 0; i < vlen; i++) {
+                        char a = p[j + i], b = value[i];
+                        if (a >= 'A' && a <= 'Z')
+                            a = (char)(a - 'A' + 'a');
+                        if (b >= 'A' && b <= 'Z')
+                            b = (char)(b - 'A' + 'a');
+                        if (a != b) {
+                            val_ok = 0;
+                            break;
+                        }
+                    }
+                    if (val_ok) {
+                        /* Value ends at end of line or separator. */
+                        size_t after = j + vlen;
+                        if (after == line_len || p[after] == ' ' ||
+                            p[after] == '\t' || p[after] == ',' ||
+                            p[after] == '\r')
+                            return 1;
+                    }
+                }
+            }
+        }
+        if (!nl)
+            break;
+        p = nl + 2;
+    }
+    return 0;
+}
+
+static int http_want_keepalive(const char *req, size_t len) {
+    if (http_header_has(req, len, "Connection", "close"))
+        return 0;
+    if (http_header_has(req, len, "Connection", "keep-alive"))
+        return 1;
+    /* HTTP/1.1 defaults to persistent; 1.0 defaults to close. */
+    return http_is_11(req, len);
+}
+
 static void http_send_response(struct tcp_conn *c, const char *ctype,
-                               const char *body, size_t body_len) {
-    char hdr[256];
+                               const char *body, size_t body_len,
+                               int keepalive) {
+    char hdr[320];
     int n = snprintf(hdr, sizeof(hdr),
-                     "HTTP/1.0 200 OK\r\n"
+                     "HTTP/1.%c 200 OK\r\n"
                      "Content-Type: %s\r\n"
                      "Content-Length: %zu\r\n"
-                     "Connection: close\r\n"
+                     "Connection: %s\r\n"
                      "\r\n",
-                     ctype, body_len);
+                     keepalive ? '1' : '0', ctype, body_len,
+                     keepalive ? "keep-alive" : "close");
     if (n > 0)
         tcp_send(c, hdr, (size_t)n);
     if (body_len)
         tcp_send(c, body, body_len);
-    tcp_close(c);
+    if (!keepalive)
+        tcp_close(c);
 }
 
 static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
@@ -95,18 +182,31 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
     if (!st || st->responded)
         return;
 
-    if (st->len + len > sizeof(st->buf))
-        len = sizeof(st->buf) - st->len;
-    memcpy(st->buf + st->len, data, len);
-    st->len += len;
+    if (len > 0 && data) {
+        if (st->len + len > sizeof(st->buf))
+            len = sizeof(st->buf) - st->len;
+        memcpy(st->buf + st->len, data, len);
+        st->len += len;
+    }
 
-    if (st->len < 4 || !memmem(st->buf, st->len, "\r\n\r\n", 4))
+    char *eoh = memmem(st->buf, st->len, "\r\n\r\n", 4);
+    if (st->len < 4 || !eoh)
         return;
 
-    st->responded = 1;
+    size_t header_end = (size_t)(eoh - st->buf) + 4;
+    /* Snapshot headers for this request (path/version/Connection). */
+    size_t req_hdr_len = header_end;
+    if (req_hdr_len > sizeof(st->buf))
+        req_hdr_len = sizeof(st->buf);
 
-    if (http_path_is(st->buf, st->len, "/_admin/connections")) {
-        /* Dump stack state into a fixed buffer via fmemopen. */
+    st->responded = 1;
+    st->req_count++;
+
+    int want_ka = http_want_keepalive(st->buf, req_hdr_len);
+    if (st->req_count >= HTTP_MAX_REQS_PER_CONN)
+        want_ka = 0;
+
+    if (http_path_is(st->buf, req_hdr_len, "/_admin/connections")) {
         char body[8192];
         memset(body, 0, sizeof(body));
         FILE *f = fmemopen(body, sizeof(body) - 1, "w");
@@ -114,7 +214,6 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
             stack_dump(c->stack, f);
             fclose(f);
         } else {
-            /* Fallback if fmemopen is unavailable. */
             snprintf(body, sizeof(body),
                      "usertcp admin\nrx=%llu tx=%llu retransmits=%llu "
                      "dup_acks=%llu fast_rexmit=%llu rto=%llu "
@@ -128,21 +227,37 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
                      (unsigned long long)c->stack->delayed_acks);
         }
         size_t blen = strlen(body);
-        http_send_response(c, "text/plain; charset=utf-8", body, blen);
-        return;
+        http_send_response(c, "text/plain; charset=utf-8", body, blen, want_ka);
+        goto after_response;
     }
 
-    if (http_path_is(st->buf, st->len, "/_admin/metrics") ||
-        http_path_is(st->buf, st->len, "/metrics")) {
+    if (http_path_is(st->buf, req_hdr_len, "/_admin/trace")) {
+        char body[8192];
+        memset(body, 0, sizeof(body));
+        FILE *f = fmemopen(body, sizeof(body) - 1, "w");
+        if (f) {
+            stack_dump_trace(c->stack, f);
+            fclose(f);
+        } else {
+            snprintf(body, sizeof(body), "trace unavailable\n");
+        }
+        size_t blen = strlen(body);
+        http_send_response(c, "text/plain; charset=utf-8", body, blen, want_ka);
+        goto after_response;
+    }
+
+    if (http_path_is(st->buf, req_hdr_len, "/_admin/metrics") ||
+        http_path_is(st->buf, req_hdr_len, "/metrics")) {
         char body[8192];
         size_t blen = stack_metrics_json(c->stack, body, sizeof(body));
         if (blen == 0) {
             const char *err = "{\"error\":\"buffer too small\"}";
-            http_send_response(c, "application/json", err, strlen(err));
+            http_send_response(c, "application/json", err, strlen(err),
+                               want_ka);
         } else {
-            http_send_response(c, "application/json", body, blen);
+            http_send_response(c, "application/json", body, blen, want_ka);
         }
-        return;
+        goto after_response;
     }
 
     /* Default: the home page. */
@@ -153,8 +268,24 @@ static void http_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
         "by hand-written C on top of a TUN device.</p>"
         "<p>Admin: "
         "<a href=\"/_admin/connections\">/_admin/connections</a> (text), "
-        "<a href=\"/_admin/metrics\">/_admin/metrics</a> (JSON).</p>\n";
-    http_send_response(c, "text/html; charset=utf-8", page, sizeof(page) - 1);
+        "<a href=\"/_admin/metrics\">/_admin/metrics</a> (JSON), "
+        "<a href=\"/_admin/trace\">/_admin/trace</a> (events).</p>\n";
+    http_send_response(c, "text/html; charset=utf-8", page, sizeof(page) - 1,
+                       want_ka);
+
+after_response:
+    if (want_ka && st->used) {
+        /* Preserve any pipelined bytes after this request's headers. */
+        size_t leftover = st->len > header_end ? st->len - header_end : 0;
+        if (leftover)
+            memmove(st->buf, st->buf + header_end, leftover);
+        st->len = leftover;
+        st->responded = 0;
+        if (leftover >= 4 && memmem(st->buf, leftover, "\r\n\r\n", 4)) {
+            /* Another full request already buffered — handle recursively. */
+            http_recv(c, NULL, 0, user);
+        }
+    }
 }
 
 static void http_close(struct tcp_conn *c, void *user) {
