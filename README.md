@@ -4,6 +4,8 @@ A user-space TCP/IP stack written from scratch in C, on top of a TUN
 device. A learning project: the goal is to understand what every kernel
 TCP implementation does, by writing one.
 
+Protocol lab (no TUN required): [https://sebby1770.github.io/usertcp/](https://sebby1770.github.io/usertcp/)
+
 **Status:** the stack answers `ping`, echoes UDP, completes the full TCP
 lifecycle (passive **and active** open → reliable data with **OOO
 reassembly**, **MSS / window-scale options**, **TCP Reno**, optional
@@ -33,8 +35,8 @@ The full project roadmap (12 milestones, ending in HTTPS) is in
 | **IPv4** | header parse + validation, checksum verify/generate, addressed-to-us filtering, fragment drop |
 | **ICMP** | echo request → echo reply (`ping` works) |
 | **UDP** | demux by port, pseudo-header checksum, echo server on port 7 |
-| **TCP** | passive + **active open**, sliding send window, **OOO reassembly**, **MSS option**, optional **window scale**, Go-Back-N + RTO (RFC 6298), **Reno**, optional delayed ACK / **Nagle**, **zero-window probe**, full close, RST, multi-connection demux |
-| **Apps** | TCP echo, **HTTP/1.1 keep-alive** `GET` server, admin endpoints |
+| **TCP** | passive + **active open**, **`tcp_accept()`**, sliding send window, **OOO reassembly**, **MSS option**, optional **window scale**, Go-Back-N + RTO (RFC 6298), **Reno**, optional delayed ACK / **Nagle**, **zero-window probe**, full close, RST, multi-connection demux |
+| **Apps** | TCP echo, **HTTP/1.1 keep-alive** `GET`/`HEAD` server, `/health`, admin endpoints |
 | **Obs** | counters, `stack_dump`, JSON metrics, **trace ring**, pcap, CLI flags |
 
 Not yet (see roadmap): SACK, sockets-style `accept()`, IPv6, TLS.

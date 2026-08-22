@@ -3,6 +3,17 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-08-22
+
+### Added
+- **`tcp_accept()`** (M8): listeners without `on_accept` leave ESTABLISHED TCBs waiting; apps pull them. HTTP/echo auto-accept is unchanged.
+- HTTP **HEAD**, **GET /health** JSON, and **404** for unknown paths. Method-aware request parsing.
+- Richer `GET /` landing page that points at admin endpoints and the protocol lab.
+- **Protocol lab website** (`web/`) and GitHub Pages: interactive walk of handshake, Reno, and teardown mapped to `src/tcp.c`.
+
+### Tests
+- `tcp_accept` queue, HEAD `/health` omits body, unknown path 404.
+
 ## [0.4.0] - 2026-08-10
 
 ### Added

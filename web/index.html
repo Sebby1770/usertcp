@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>usertcp lab</title>
+    <meta name="description" content="Walk the user-space TCP/IP stack: handshake, Reno, teardown — mapped to src/tcp.c." />
+    <meta name="theme-color" content="#0c1014" />
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="static/styles.css" />
+    <script type="module" src="static/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <p class="eyebrow">User-space TCP/IP in C</p>
+      <h1>usertcp</h1>
+      <p class="lede">
+        A TUN-backed IPv4/TCP stack with Reno, OOO reassembly, MSS, window scale, and HTTP/1.1.
+        This lab walks the same state machine that <code>src/tcp.c</code> implements.
+      </p>
+    </header>
+    <main>
+      <section class="board">
+        <div class="tcb">
+          <h2>TCB</h2>
+          <dl id="tcb"></dl>
+        </div>
+        <ol class="timeline" id="timeline"></ol>
+      </section>
+      <section class="controls">
+        <button id="reset" type="button">Reset</button>
+        <button id="next" class="primary" type="button">Next event</button>
+        <p id="note"></p>
+        <p class="foot">
+          Run the real stack with <code>make && sudo ./usertcp</code>.
+          <a href="https://github.com/Sebby1770/usertcp">Source</a>
+        </p>
+      </section>
+    </main>
+  </body>
+</html>

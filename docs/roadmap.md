@@ -17,8 +17,9 @@ adds the tests + debugging workflow that proves it works.
   + window-scale options**, zero-window probe
 - ✅ **M7** Congestion control (Reno) — IW10, slow start, congestion
   avoidance, fast retransmit/recovery, RTO → slow start (RFC 5681)
-- 🟡 **M8** Multi-connection demux by 4-tuple + **active open
-  (`tcp_connect` / `SYN_SENT`)**; sockets-style `accept()` still to do
+- ✅ **M8** Multi-connection demux by 4-tuple + **active open
+  (`tcp_connect` / `SYN_SENT`)** + **`tcp_accept()`** for listeners
+  without `on_accept`
 - ✅ **M9** HTTP server (`GET` → static page) + **HTTP/1.1 keep-alive**
 - ⏳ **M10** TLS → HTTPS
 - 🟡 **M11** Observability — `stack_dump`, counters, admin HTTP,

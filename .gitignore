@@ -6,6 +6,7 @@
 *.dSYM/
 /usertcp
 /tests/test_stack
+_site/
 
 # editor
 .vscode/

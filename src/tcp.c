@@ -562,6 +562,21 @@ int tcp_listen(struct stack *s, uint16_t port, tcp_accept_cb on_accept,
     return -1;
 }
 
+struct tcp_conn *tcp_accept(struct stack *s, uint16_t port) {
+    struct tcp_listener *l = listener_find(s, port);
+    if (!l)
+        return NULL;
+    for (int i = 0; i < TCP_MAX_CONNS; i++) {
+        struct tcp_conn *c = &s->conns[i];
+        if (c->used && c->listener == l && c->state == TCP_ESTABLISHED &&
+            !c->accepted) {
+            c->accepted = 1;
+            return c;
+        }
+    }
+    return NULL;
+}
+
 struct tcp_conn *tcp_connect(struct stack *s, uint32_t remote_ip,
                              uint16_t remote_port, uint16_t local_port,
                              tcp_conn_cb on_connected, tcp_recv_cb on_recv,
@@ -986,9 +1001,10 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
              * not inflate cwnd (RFC 5681 grows only on data ACKs). */
             if (syn_acked && c->state == TCP_SYN_RCVD) {
                 tcp_set_state(c, TCP_ESTABLISHED);
-                c->accepted = 1;
-                if (c->listener && c->listener->on_accept)
+                if (c->listener && c->listener->on_accept) {
+                    c->accepted = 1;
                     c->listener->on_accept(c, c->listener->user);
+                }
             }
 
             /* Congestion control: new ACKs after the handshake, and

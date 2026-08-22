@@ -190,6 +190,11 @@ const char *tcp_state_name(enum tcp_state st);
 int tcp_listen(struct stack *s, uint16_t port, tcp_accept_cb on_accept,
                tcp_recv_cb on_recv, tcp_close_cb on_close, void *user);
 
+/* Pull a completed passive-open TCB for `port` whose listener did not
+ * register on_accept. Returns NULL if none are waiting. Listeners that
+ * do register on_accept still auto-accept as before. */
+struct tcp_conn *tcp_accept(struct stack *s, uint16_t port);
+
 /* Active open: allocate a TCB, enter SYN_SENT, emit SYN. `local_port` 0
  * picks an ephemeral port in [49152, 65535]. Returns the connection or
  * NULL on failure (no free TCB / no free ephemeral port). on_connected

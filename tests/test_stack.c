@@ -1431,6 +1431,108 @@ static void test_trace_ring(struct stack *s) {
     s->trace = saved;
 }
 
+static void test_tcp_accept(struct stack *s) {
+    printf("test_tcp_accept\n");
+    uint16_t port = 18080;
+    CHECK(tcp_listen(s, port, NULL, NULL, NULL, NULL) == 0,
+          "listen without on_accept");
+    uint16_t cport = 54001;
+    uint32_t sisn = do_handshake_port(s, cport, port, 40000);
+    CHECK(sisn != 0, "handshake for tcp_accept");
+    struct tcp_conn *pending = find_conn(s, cport);
+    CHECK(pending != NULL && pending->accepted == 0,
+          "TCB waits for tcp_accept");
+    struct tcp_conn *got = tcp_accept(s, port);
+    CHECK(got == pending, "tcp_accept returns waiting TCB");
+    CHECK(got != NULL && got->accepted == 1, "accepted flag set");
+    CHECK(tcp_accept(s, port) == NULL, "accept queue empty afterwards");
+}
+
+static void test_http_head_and_health(struct stack *s) {
+    printf("test_http_head_and_health\n");
+    uint16_t cport = 54002;
+    uint32_t client_isn = 41000;
+    uint8_t seg[1024], pkt[2048];
+    cap_reset();
+    size_t sl =
+        build_tcp(client_isn, 0, TCP_SYN, cport, APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "HEAD handshake SYN-ACK");
+    if (idx < 0)
+        return;
+    uint32_t sisn = ntohl(cap_tcp(idx)->seq);
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_HTTP_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    const char *req = "HEAD /health HTTP/1.0\r\n\r\n";
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK | TCP_PSH, cport,
+                   APP_HTTP_PORT, (const uint8_t *)req, strlen(req), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    int saw_json_type = 0, saw_body = 0, saw_200 = 0;
+    for (int i = 0; i < cap_count; i++) {
+        size_t dl = cap_tcp_dlen(i);
+        if (!dl)
+            continue;
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        size_t hl = IPV4_HDR_LEN(ip);
+        struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+        char tmp[2048];
+        size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+        memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+        tmp[n] = '\0';
+        if (strstr(tmp, "HTTP/1.0 200"))
+            saw_200 = 1;
+        if (strstr(tmp, "application/json"))
+            saw_json_type = 1;
+        if (strstr(tmp, "\"ok\":true"))
+            saw_body = 1;
+    }
+    CHECK(saw_200, "HEAD /health returns 200");
+    CHECK(saw_json_type, "HEAD /health advertises JSON");
+    CHECK(!saw_body, "HEAD /health omits JSON body");
+
+    uint16_t cport2 = 54003;
+    uint32_t isn2 = 42000;
+    cap_reset();
+    sl = build_tcp(isn2, 0, TCP_SYN, cport2, APP_HTTP_PORT, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "404 handshake SYN-ACK");
+    if (idx < 0)
+        return;
+    uint32_t sisn2 = ntohl(cap_tcp(idx)->seq);
+    cap_reset();
+    sl = build_tcp(isn2 + 1, sisn2 + 1, TCP_ACK, cport2, APP_HTTP_PORT, NULL,
+                   0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    const char *bad = "GET /nope HTTP/1.0\r\n\r\n";
+    cap_reset();
+    sl = build_tcp(isn2 + 1, sisn2 + 1, TCP_ACK | TCP_PSH, cport2,
+                   APP_HTTP_PORT, (const uint8_t *)bad, strlen(bad), seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int saw_404 = 0;
+    for (int i = 0; i < cap_count; i++) {
+        size_t dl = cap_tcp_dlen(i);
+        if (!dl)
+            continue;
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        size_t hl = IPV4_HDR_LEN(ip);
+        struct tcp_hdr *t = (struct tcp_hdr *)(cap_buf[i] + hl);
+        char tmp[1024];
+        size_t n = dl < sizeof(tmp) - 1 ? dl : sizeof(tmp) - 1;
+        memcpy(tmp, cap_buf[i] + hl + TCP_DATA_OFFSET(t), n);
+        tmp[n] = '\0';
+        if (strstr(tmp, "404"))
+            saw_404 = 1;
+    }
+    CHECK(saw_404, "unknown path returns 404");
+}
+
 int main(void) {
     g_local = inet_addr("10.0.0.2");
     g_peer = inet_addr("10.0.0.1");
@@ -1472,6 +1574,8 @@ int main(void) {
     test_nagle(&s);
     test_http_keepalive(&s);
     test_trace_ring(&s);
+    test_tcp_accept(&s);
+    test_http_head_and_health(&s);
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
