@@ -132,6 +132,13 @@ carry the option only after both sides have sent it (`ts_ok`). A timestamp
 that is older in signed 32-bit order does not update `ts_recent`, and the
 segment is still accepted.
 
+## PAWS
+
+Off by default. `usertcp --paws` turns on timestamps and discards a
+segment whose TSval is older than `ts_recent` in signed 32-bit order.
+The handshake is not checked, and a segment with no timestamp is kept.
+Counter: `paws_drops`.
+
 ## Nagle
 
 Off by default. With `usertcp --nagle` (or `stack->nagle = 1`), a new
@@ -165,8 +172,8 @@ without keep-alive still tears down after the response.
   `retransmits`, `resets`, `dup_acks`, `fast_retransmits`, `rto_events`,
   `delayed_acks`, `zwp_probes`, `sack_blocks_sent`, `sack_bytes_skipped`,
   `icmp_time_exceeded`, `icmp_port_unreach`, `keepalive_probes`,
-  `keepalive_drops`, `rtt_hist[8]`, `seg_hist[8]`. Timestamp negotiation
-  is per connection (`ts_ok`), not a stack counter.
+  `keepalive_drops`, `paws_drops`, `rtt_hist[8]`, `seg_hist[8]`. Timestamp
+  negotiation is per connection (`ts_ok`), not a stack counter.
 - **Per-connection**: `cwnd`, `ssthresh`, `peer_mss`, `wscale`,
   `bytes_sent/acked`, `segs_sent/rexmit`, `max_cwnd_seen`
 - **`stack_dump(s, FILE*)`** — text dump of counters + every active TCB

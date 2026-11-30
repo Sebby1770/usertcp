@@ -3,6 +3,22 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] - 2026-11-30
+
+### Added
+
+- **PAWS** (RFC 7323), off unless `stack->paws` or `usertcp --paws`.
+  `--paws` also turns timestamps on. After timestamps are negotiated, a
+  segment whose TSval is older in signed 32-bit order is discarded before
+  it can move the connection. `ts_recent` stays put, and `paws_drops`
+  counts the drop. A missing timestamp is still accepted. SYN segments
+  are not checked.
+
+### Tests
+
+- An old timestamp is delivered while PAWS is off, discarded while it is
+  on, and a newer timestamp on the same sequence is then accepted.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added

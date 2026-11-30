@@ -29,7 +29,8 @@
  * Timestamps (RFC 7323) stay off unless stack->timestamps is set. The SYN
  * and SYN-ACK offer the option; ts_ok is set only when the peer sends one
  * too. Later ACK segments then carry TSval = now_ms and TSecr = ts_recent.
- * An older timestamp does not move ts_recent, and it is not discarded. */
+ * An older timestamp does not move ts_recent. It is discarded only when
+ * stack->paws is also set (RFC 7323 PAWS). That check stays off by default. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -1284,7 +1285,7 @@ static void apply_peer_window(struct tcp_conn *c, uint32_t wire_wnd,
 }
 
 /* Negotiate timestamps only when we offered them and the peer sent one.
- * ts_recent echoes that TSval. PAWS is not applied. */
+ * ts_recent echoes that TSval. PAWS is a separate check in segment_arrives. */
 static void finish_timestamps(struct tcp_conn *c, int peer_offered_ts,
                               uint32_t peer_ts) {
     if (c->stack->timestamps && peer_offered_ts) {
@@ -1306,6 +1307,23 @@ static void note_timestamp(struct tcp_conn *c, const uint8_t *opt, size_t optlen
         return;
     if ((int32_t)(peer_ts - c->ts_recent) >= 0)
         c->ts_recent = peer_ts;
+}
+
+/* RFC 7323 PAWS. Returns 1 when the segment must be discarded.
+ * Off unless stack->paws is set, and only after timestamps were negotiated.
+ * SYN segments are not checked. A segment with no timestamp is kept. */
+static int paws_reject(struct tcp_conn *c, uint8_t flags, const uint8_t *opt,
+                       size_t optlen) {
+    uint32_t peer_ts = 0;
+    if (!c->stack->paws || !c->ts_ok || (flags & TCP_SYN))
+        return 0;
+    if (!opt || optlen == 0 || !parse_timestamp(opt, optlen, &peer_ts))
+        return 0;
+    if ((int32_t)(peer_ts - c->ts_recent) < 0) {
+        c->stack->paws_drops++;
+        return 1;
+    }
+    return 0;
 }
 
 /* Finalize window-scale negotiation once both sides' offers are known. */
@@ -1404,6 +1422,11 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                                  optlen);
         return;
     }
+
+    /* Drop a wrapped timestamp before it can move windows, ACK state, or
+     * the receive cursor. The handshake SYN-ACK is handled above. */
+    if (paws_reject(c, flags, opt, optlen))
+        return;
 
     /* Any segment from the peer proves it is alive, including a pure ACK. */
     note_peer_activity(c);

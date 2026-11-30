@@ -374,7 +374,7 @@ Wireshark to decrypt the capture.
 5. Counters: bytes in/out, retransmits, dup ACKs, RTO hits,
    delayed ACKs, ZWP probes. ✅ **RTT histogram** ✅ (v0.6).
    **Segment-size histogram** ✅ (v0.8). **TCP keepalive** ✅ (v0.9).
-   **TCP timestamps** ✅ (v0.10, no PAWS).
+   **TCP timestamps** ✅ (v0.10). **PAWS** ✅ (v0.11, off by default).
 
 **Stretch.** Built-in REPL; Perfetto/Chrome-trace integration for
 packet-flow flame graphs.

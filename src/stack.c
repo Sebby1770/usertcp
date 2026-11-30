@@ -78,14 +78,15 @@ void stack_dump(struct stack *s, FILE *out) {
             (unsigned long long)s->seg_hist[6],
             (unsigned long long)s->seg_hist[7]);
     fprintf(out,
-            "keepalive_probes=%llu keepalive_drops=%llu\n",
+            "keepalive_probes=%llu keepalive_drops=%llu paws_drops=%llu\n",
             (unsigned long long)s->keepalive_probes,
-            (unsigned long long)s->keepalive_drops);
+            (unsigned long long)s->keepalive_drops,
+            (unsigned long long)s->paws_drops);
     fprintf(out,
             "now_ms=%u delayed_ack=%d window_scale=%d nagle=%d trace=%d "
-            "keepalive=%d timestamps=%d\n\n",
+            "keepalive=%d timestamps=%d paws=%d\n\n",
             s->now_ms, s->delayed_ack, s->window_scale, s->nagle, s->trace,
-            s->keepalive, s->timestamps);
+            s->keepalive, s->timestamps, s->paws);
 
     int nconn = 0;
     for (int i = 0; i < TCP_MAX_CONNS; i++) {
@@ -142,8 +143,9 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         "\"rtt_hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
         "\"seg_hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
         "\"keepalive_probes\":%llu,\"keepalive_drops\":%llu,"
+        "\"paws_drops\":%llu,"
         "\"delayed_ack\":%s,\"window_scale\":%s,\"nagle\":%s,"
-        "\"trace\":%s,\"timestamps\":%s,\"now_ms\":%u,\"connections\":[",
+        "\"trace\":%s,\"timestamps\":%s,\"paws\":%s,\"now_ms\":%u,\"connections\":[",
         (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
         (unsigned long long)s->rx_bytes, (unsigned long long)s->tx_bytes,
         (unsigned long long)s->retransmits, (unsigned long long)s->resets,
@@ -166,10 +168,12 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         (unsigned long long)s->seg_hist[6], (unsigned long long)s->seg_hist[7],
         (unsigned long long)s->keepalive_probes,
         (unsigned long long)s->keepalive_drops,
+        (unsigned long long)s->paws_drops,
         s->delayed_ack ? "true" : "false",
         s->window_scale ? "true" : "false", s->nagle ? "true" : "false",
         s->trace ? "true" : "false",
-        s->timestamps ? "true" : "false", s->now_ms);
+        s->timestamps ? "true" : "false",
+        s->paws ? "true" : "false", s->now_ms);
     if (n < 0 || (size_t)n >= buflen)
         return 0;
 

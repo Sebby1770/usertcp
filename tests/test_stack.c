@@ -2245,6 +2245,113 @@ static void test_timestamps(void) {
     CHECK(ack_ecr == 0x11111111u, "ACK echoes the peer TSval");
 }
 
+static int g_paws_recv;
+
+static void paws_on_recv(struct tcp_conn *c, const uint8_t *data, size_t len,
+                         void *user) {
+    (void)c;
+    (void)data;
+    (void)user;
+    g_paws_recv += (int)len;
+}
+
+static void paws_put_ts(uint8_t *opt, uint32_t tsval) {
+    uint32_t net = htonl(tsval);
+    uint32_t zero = 0;
+    opt[0] = TCPOPT_NOP;
+    opt[1] = TCPOPT_NOP;
+    opt[2] = TCPOPT_TIMESTAMP;
+    opt[3] = TCPOLEN_TIMESTAMP;
+    memcpy(opt + 4, &net, 4);
+    memcpy(opt + 8, &zero, 4);
+}
+
+static struct tcp_conn *paws_open(struct stack *s, uint16_t lport, uint16_t rport,
+                                  uint32_t peer_isn, uint32_t *iss_out) {
+    static uint8_t seg[256], pkt[512], opt[12];
+    struct tcp_conn *c;
+    int idx;
+    uint32_t iss;
+    size_t sl;
+    cap_reset();
+    c = tcp_connect(s, g_peer, rport, lport, NULL, paws_on_recv, NULL, NULL);
+    if (!c)
+        return NULL;
+    idx = cap_find(IP_PROTO_TCP);
+    if (idx < 0)
+        return NULL;
+    iss = ntohl(cap_tcp(idx)->seq);
+    if (iss_out)
+        *iss_out = iss;
+    paws_put_ts(opt, 0x11111111u);
+    sl = build_tcp_opts(peer_isn, iss + 1, TCP_SYN | TCP_ACK, rport, lport, opt,
+                        12, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    return c;
+}
+
+static void paws_data(struct stack *s, uint16_t lport, uint16_t rport,
+                      uint32_t seq, uint32_t ack, uint32_t tsval) {
+    static uint8_t seg[256], pkt[512], opt[12];
+    uint8_t payload[4] = {'p', 'i', 'n', 'g'};
+    size_t sl;
+    paws_put_ts(opt, tsval);
+    cap_reset();
+    sl = build_tcp_opts(seq, ack, TCP_ACK | TCP_PSH, rport, lport, opt, 12,
+                        payload, 4, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+}
+
+static void test_paws(void) {
+    printf("test_paws\n");
+    static struct stack off;
+    static struct stack on;
+    struct tcp_conn *c;
+    uint32_t iss = 0;
+    uint32_t peer_isn = 80;
+    uint32_t cursor;
+    char js[8192];
+    int jn;
+
+    stack_init(&off, g_local, cap_output, NULL);
+    CHECK(off.paws == 0, "paws off by default");
+    off.timestamps = 1;
+    g_paws_recv = 0;
+    c = paws_open(&off, 56016, 4407, peer_isn, &iss);
+    CHECK(c != NULL && c->state == TCP_ESTABLISHED, "paws-off handshake");
+    if (!c || c->state != TCP_ESTABLISHED)
+        return;
+    CHECK(c->ts_recent == 0x11111111u, "paws-off learned the peer timestamp");
+    paws_data(&off, 56016, 4407, peer_isn + 1, iss + 1, 0x11111110u);
+    CHECK(c->rcv_nxt == peer_isn + 1 + 4, "old timestamp accepted while paws is off");
+    CHECK(g_paws_recv == 4, "payload delivered while paws is off");
+    CHECK(off.paws_drops == 0, "paws_drops stays zero while the check is off");
+
+    stack_init(&on, g_local, cap_output, NULL);
+    on.timestamps = 1;
+    on.paws = 1;
+    g_paws_recv = 0;
+    iss = 0;
+    peer_isn = 81;
+    c = paws_open(&on, 56017, 4408, peer_isn, &iss);
+    CHECK(c != NULL && c->state == TCP_ESTABLISHED, "paws handshake");
+    if (!c || c->state != TCP_ESTABLISHED)
+        return;
+    cursor = c->rcv_nxt;
+    paws_data(&on, 56017, 4408, cursor, iss + 1, 0x11111110u);
+    CHECK(c->rcv_nxt == cursor, "older timestamp is discarded");
+    CHECK(g_paws_recv == 0, "discarded payload is not delivered");
+    CHECK(on.paws_drops == 1, "one paws drop");
+    CHECK(c->ts_recent == 0x11111111u, "discarded timestamp does not move ts_recent");
+    paws_data(&on, 56017, 4408, cursor, iss + 1, 0x11111112u);
+    CHECK(c->rcv_nxt == cursor + 4, "newer timestamp is accepted");
+    CHECK(g_paws_recv == 4, "newer payload is delivered");
+    CHECK(on.paws_drops == 1, "an accepted segment is not a paws drop");
+    CHECK(c->ts_recent == 0x11111112u, "ts_recent moves forward");
+    jn = (int)stack_metrics_json(&on, js, sizeof(js));
+    CHECK(jn > 0 && strstr(js, "\"paws_drops\":1") != NULL, "JSON exports paws_drops");
+}
+
 static void test_rtt_hist(void) {
     printf("test_rtt_hist\n");
     /* Fresh stack so now_ms starts at 0. A 15 ms sample is bucket 1,
@@ -2353,6 +2460,7 @@ int main(void) {
     test_seg_hist();
     test_keepalive();
     test_timestamps();
+    test_paws();
     test_rtt_hist();
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
