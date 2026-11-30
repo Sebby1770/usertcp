@@ -63,6 +63,7 @@ static void usage(const char *argv0) {
             "      --keepalive     TCP keepalive probes after 2h idle\n"
             "      --timestamps    advertise RFC 7323 TCP timestamps\n"
             "      --paws          drop segments with an older timestamp\n"
+            "      --challenge-ack challenge-ACK an in-window RST (RFC 5961)\n"
             "\n"
             "Environment:\n"
             "  USERTCP_PCAP=PATH   same as --pcap PATH\n"
@@ -93,6 +94,7 @@ int main(int argc, char **argv) {
     int keepalive = 0;
     int timestamps = 0;
     int paws = 0;
+    int challenge_ack = 0;
     const char *pcap_path = getenv("USERTCP_PCAP");
 
     for (int i = 1; i < argc; i++) {
@@ -131,6 +133,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--paws") == 0) {
             paws = 1;
             timestamps = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--challenge-ack") == 0) {
+            challenge_ack = 1;
             continue;
         }
         if (strcmp(argv[i], "--pcap") == 0) {
@@ -187,15 +193,17 @@ int main(int argc, char **argv) {
     stack.keepalive = keepalive;
     stack.timestamps = timestamps;
     stack.paws = paws;
+    stack.challenge_ack = challenge_ack;
     g_stack = &stack;
     apps_register(&stack);
 
-    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s%s%s%s%s%s%s\n", ifname,
+    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s%s%s%s%s%s%s%s\n", ifname,
             STACK_IP, g_tun_fd, verbose ? " [verbose]" : "",
             delayed_ack ? " [delayed-ack]" : "",
             window_scale ? " [wscale]" : "", nagle ? " [nagle]" : "",
             trace ? " [trace]" : "", keepalive ? " [keepalive]" : "",
-            timestamps ? " [timestamps]" : "", paws ? " [paws]" : "");
+            timestamps ? " [timestamps]" : "", paws ? " [paws]" : "",
+            challenge_ack ? " [challenge-ack]" : "");
 #if defined(__APPLE__)
     fprintf(stderr,
             "\n  in another terminal, bring the interface up:\n"

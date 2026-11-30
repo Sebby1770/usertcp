@@ -48,6 +48,8 @@ struct stack {
     int keepalive;    /* 0 (default): no probes; 1: RFC 1122 keepalive */
     int timestamps;   /* 0 (default): no TS option; 1: RFC 7323 timestamps */
     int paws;         /* 0 (default): keep old timestamps; 1: discard them */
+    int challenge_ack; /* 0 (default): ignore an in-window RST that is not
+                        * RCV.NXT; 1: RFC 5961 challenge ACK */
     uint32_t keepalive_idle_ms; /* quiet time before the first probe */
     uint32_t keepalive_int_ms;  /* gap between unanswered probes */
     int keepalive_max;          /* unanswered probes before RST */
@@ -75,6 +77,7 @@ struct stack {
     uint64_t keepalive_probes;   /* TCP keepalive probes sent */
     uint64_t keepalive_drops;    /* connections reset after unanswered probes */
     uint64_t paws_drops;         /* segments discarded by PAWS */
+    uint64_t challenge_acks;     /* RFC 5961 challenge ACKs sent */
     /* RTT samples (ms), half-open: [0,10) [10,20) [20,50) [50,100)
      * [100,200) [200,500) [500,1000) [1000, inf). */
     uint64_t rtt_hist[8];

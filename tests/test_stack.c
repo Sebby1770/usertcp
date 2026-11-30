@@ -2352,6 +2352,103 @@ static void test_paws(void) {
     CHECK(jn > 0 && strstr(js, "\"paws_drops\":1") != NULL, "JSON exports paws_drops");
 }
 
+static struct tcp_conn *challenge_open(struct stack *s, uint16_t lport,
+                                       uint16_t rport, uint32_t peer_isn,
+                                       uint32_t *iss_out) {
+    static uint8_t seg[256], pkt[512];
+    struct tcp_conn *c;
+    int idx;
+    uint32_t iss;
+    size_t sl;
+    cap_reset();
+    c = tcp_connect(s, g_peer, rport, lport, NULL, NULL, NULL, NULL);
+    if (!c)
+        return NULL;
+    idx = cap_find(IP_PROTO_TCP);
+    if (idx < 0)
+        return NULL;
+    iss = ntohl(cap_tcp(idx)->seq);
+    if (iss_out)
+        *iss_out = iss;
+    sl = build_tcp(peer_isn, iss + 1, TCP_SYN | TCP_ACK, rport, lport, NULL, 0,
+                   seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    return c;
+}
+
+static void challenge_rst(struct stack *s, uint16_t lport, uint16_t rport,
+                          uint32_t seq, uint32_t ack) {
+    static uint8_t seg[256], pkt[512];
+    size_t sl;
+    cap_reset();
+    sl = build_tcp(seq, ack, TCP_RST, rport, lport, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+}
+
+static void test_challenge_ack(void) {
+    printf("test_challenge_ack\n");
+    static struct stack off;
+    static struct stack on;
+    struct tcp_conn *c;
+    struct tcp_hdr *ack;
+    uint32_t iss;
+    uint32_t peer_isn;
+    uint32_t cursor;
+    int idx;
+    char js[8192];
+    int jn;
+
+    iss = 0;
+    peer_isn = 82;
+    stack_init(&off, g_local, cap_output, NULL);
+    CHECK(off.challenge_ack == 0, "challenge ack off by default");
+    c = challenge_open(&off, 56018, 4409, peer_isn, &iss);
+    CHECK(c != NULL && c->state == TCP_ESTABLISHED, "challenge-off handshake");
+    if (!c || c->state != TCP_ESTABLISHED)
+        return;
+    cursor = c->rcv_nxt;
+    challenge_rst(&off, 56018, 4409, cursor + 10, iss + 1);
+    CHECK(c->state == TCP_ESTABLISHED,
+          "in-window RST does not abort while the flag is off");
+    CHECK(cap_find(IP_PROTO_TCP) < 0, "no challenge ACK while the flag is off");
+    CHECK(off.challenge_acks == 0, "challenge_acks stays zero while the flag is off");
+
+    iss = 0;
+    peer_isn = 83;
+    stack_init(&on, g_local, cap_output, NULL);
+    on.challenge_ack = 1;
+    CHECK(on.timestamps == 0, "challenge ack does not force timestamps");
+    CHECK(on.paws == 0, "challenge ack does not force paws");
+    c = challenge_open(&on, 56019, 4410, peer_isn, &iss);
+    CHECK(c != NULL && c->state == TCP_ESTABLISHED, "challenge handshake");
+    if (!c || c->state != TCP_ESTABLISHED)
+        return;
+    cursor = c->rcv_nxt;
+    challenge_rst(&on, 56019, 4410, cursor + 70000u, iss + 1);
+    CHECK(c->state == TCP_ESTABLISHED, "out-of-window RST does not abort");
+    CHECK(on.challenge_acks == 0, "out-of-window RST is not a challenge");
+    CHECK(cap_find(IP_PROTO_TCP) < 0, "out-of-window RST draws no ACK");
+
+    challenge_rst(&on, 56019, 4410, cursor + 10, iss + 1);
+    CHECK(c->state == TCP_ESTABLISHED, "in-window RST stays established");
+    CHECK(c->rcv_nxt == cursor, "challenge ACK does not move rcv_nxt");
+    CHECK(on.challenge_acks == 1, "one challenge ACK");
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "challenge ACK is emitted");
+    if (idx >= 0) {
+        ack = cap_tcp(idx);
+        CHECK((ack->flags & TCP_ACK) != 0, "challenge segment is an ACK");
+        CHECK((ack->flags & TCP_RST) == 0, "challenge segment is not a RST");
+        CHECK(cap_tcp_dlen(idx) == 0, "challenge ACK has no payload");
+        CHECK(ntohl(ack->ack) == cursor, "challenge ACK acknowledges rcv_nxt");
+    }
+    challenge_rst(&on, 56019, 4410, cursor, iss + 1);
+    CHECK(find_conn(&on, 4410) == NULL, "exact RCV.NXT RST frees the connection");
+    jn = (int)stack_metrics_json(&on, js, sizeof(js));
+    CHECK(jn > 0 && strstr(js, "\"challenge_acks\":1") != NULL,
+          "JSON exports challenge_acks");
+}
+
 static void test_rtt_hist(void) {
     printf("test_rtt_hist\n");
     /* Fresh stack so now_ms starts at 0. A 15 ms sample is bucket 1,
@@ -2461,6 +2558,7 @@ int main(void) {
     test_keepalive();
     test_timestamps();
     test_paws();
+    test_challenge_ack();
     test_rtt_hist();
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);

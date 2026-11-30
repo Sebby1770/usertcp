@@ -30,7 +30,9 @@
  * and SYN-ACK offer the option; ts_ok is set only when the peer sends one
  * too. Later ACK segments then carry TSval = now_ms and TSecr = ts_recent.
  * An older timestamp does not move ts_recent. It is discarded only when
- * stack->paws is also set (RFC 7323 PAWS). That check stays off by default. */
+ * stack->paws is also set (RFC 7323 PAWS). That check stays off by default.
+ * An in-window RST that is not exactly RCV.NXT draws a challenge ACK only
+ * when stack->challenge_ack is set (RFC 5961). That stays off by default. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -1431,11 +1433,27 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
     /* Any segment from the peer proves it is alive, including a pure ACK. */
     note_peer_activity(c);
 
-    /* RST: abort if it falls in the receive window. */
+    /* RST. Exact RCV.NXT aborts. SYN-RECEIVED aborts on any RST.
+     * An in-window RST that is not exactly RCV.NXT is a challenge ACK
+     * only when stack->challenge_ack is set (RFC 5961). Otherwise it is
+     * ignored, which is the historical host behavior. A RST outside the
+     * window is a silent drop and does not increment the counter. */
     if (flags & TCP_RST) {
         if (seq == c->rcv_nxt || c->state == TCP_SYN_RCVD) {
             tcp_notify_close(c);
             tcp_free(c);
+            return;
+        }
+        if (c->stack->challenge_ack) {
+            uint32_t rcv_wnd;
+            uint32_t end;
+            rcv_wnd = adv_window(c, 0);
+            end = c->rcv_nxt + rcv_wnd;
+            /* RCV.NXT <= SEG.SEQ < RCV.NXT + RCV.WND */
+            if (seq_ge(seq, c->rcv_nxt) && seq_lt(seq, end)) {
+                c->stack->challenge_acks++;
+                tcp_send_ack_now(c);
+            }
         }
         return;
     }

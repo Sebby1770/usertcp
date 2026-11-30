@@ -228,7 +228,7 @@ leaks).
 **Debugging.** `dump-connections` debug command; Wireshark color-codes
 FIN.
 
-**Stretch.** RFC 5961 challenge ACKs.
+**Stretch.** RFC 5961 challenge ACKs are optional in v0.12 and off by default.
 
 ---
 

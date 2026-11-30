@@ -3,6 +3,24 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.12.0] - 2026-12-01
+
+### Added
+
+- **Challenge ACK** (RFC 5961), off unless `stack->challenge_ack` or
+  `usertcp --challenge-ack`. The flag does not turn timestamps or PAWS on.
+  An RST whose sequence is inside the receive window but is not exactly
+  `rcv_nxt` draws one pure ACK and increments `challenge_acks`. The
+  connection stays up. An RST outside the window is still a silent drop.
+  An RST at exactly `rcv_nxt`, and any RST in SYN-RECEIVED, still aborts.
+
+### Tests
+
+- With the flag off, an in-window RST that is not `rcv_nxt` leaves the
+  connection established and emits nothing. With the flag on, the same
+  RST is answered once, an out-of-window RST is ignored, and an exact
+  `rcv_nxt` RST still frees the connection.
+
 ## [0.11.0] - 2026-11-30
 
 ### Added

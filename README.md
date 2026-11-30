@@ -139,6 +139,15 @@ segment whose TSval is older than `ts_recent` in signed 32-bit order.
 The handshake is not checked, and a segment with no timestamp is kept.
 Counter: `paws_drops`.
 
+## Challenge ACK
+
+Off by default. `usertcp --challenge-ack` (or `stack->challenge_ack = 1`)
+answers an in-window RST that is not exactly `rcv_nxt` with one pure ACK
+(RFC 5961). The connection stays established. A RST outside the window is
+dropped quietly. A RST at `rcv_nxt`, and any RST in SYN-RECEIVED, still
+aborts the connection. The flag does not enable timestamps. Counter:
+`challenge_acks`.
+
 ## Nagle
 
 Off by default. With `usertcp --nagle` (or `stack->nagle = 1`), a new
@@ -172,7 +181,8 @@ without keep-alive still tears down after the response.
   `retransmits`, `resets`, `dup_acks`, `fast_retransmits`, `rto_events`,
   `delayed_acks`, `zwp_probes`, `sack_blocks_sent`, `sack_bytes_skipped`,
   `icmp_time_exceeded`, `icmp_port_unreach`, `keepalive_probes`,
-  `keepalive_drops`, `paws_drops`, `rtt_hist[8]`, `seg_hist[8]`. Timestamp
+  `keepalive_drops`, `paws_drops`, `challenge_acks`, `rtt_hist[8]`,
+  `seg_hist[8]`. Timestamp
   negotiation is per connection (`ts_ok`), not a stack counter.
 - **Per-connection**: `cwnd`, `ssthresh`, `peer_mss`, `wscale`,
   `bytes_sent/acked`, `segs_sent/rexmit`, `max_cwnd_seen`
