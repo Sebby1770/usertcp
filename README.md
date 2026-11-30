@@ -8,7 +8,7 @@ Protocol lab (no TUN required): [https://sebby1770.github.io/usertcp/](https://s
 
 **Status:** the stack answers `ping`, echoes UDP, completes the full TCP
 lifecycle (passive **and active** open → reliable data with **OOO
-reassembly**, **MSS / window-scale options**, **TCP Reno**, optional
+reassembly**, **SACK**, **MSS / window-scale options**, **TCP Reno**, optional
 Nagle → teardown with TIME_WAIT), and serves **HTTP/1.1 keep-alive** —
 all framed by hand from the IP header up. Live state is exposed via
 `stack_dump`, JSON metrics, and a structured event ring
@@ -33,13 +33,13 @@ The full project roadmap (12 milestones, ending in HTTPS) is in
 | Layer | Done |
 |---|---|
 | **IPv4** | header parse + validation, checksum verify/generate, addressed-to-us filtering, fragment drop |
-| **ICMP** | echo request → echo reply (`ping` works) |
+| **ICMP** | echo request → echo reply (`ping` works); **Time Exceeded** (type 11) for non-local TTL ≤ 1 |
 | **UDP** | demux by port, pseudo-header checksum, echo server on port 7 |
-| **TCP** | passive + **active open**, **`tcp_accept()`**, sliding send window, **OOO reassembly**, **MSS option**, optional **window scale**, Go-Back-N + RTO (RFC 6298), **Reno**, optional delayed ACK / **Nagle**, **zero-window probe**, full close, RST, multi-connection demux |
+| **TCP** | passive + **active open**, **`tcp_accept()`**, sliding send window, **OOO reassembly**, **SACK**, **MSS option**, optional **window scale**, Go-Back-N + RTO (RFC 6298), **Reno**, optional delayed ACK / **Nagle**, **zero-window probe**, full close, RST, multi-connection demux |
 | **Apps** | TCP echo, **HTTP/1.1 keep-alive** `GET`/`HEAD` server, `/health`, admin endpoints |
-| **Obs** | counters, `stack_dump`, JSON metrics, **trace ring**, pcap, CLI flags |
+| **Obs** | counters, `stack_dump`, JSON metrics, **RTT histogram**, **trace ring**, pcap, CLI flags |
 
-Not yet (see roadmap): SACK, sockets-style `accept()`, IPv6, TLS.
+Not yet (see roadmap): sockets-style `accept()`, IPv6, TLS.
 
 ## TCP receive reassembly (M6)
 
@@ -92,6 +92,23 @@ compatibility. Enable with `usertcp --wscale`: we advertise shift
 offer the option (RFC 7323); SYN windows are never scaled.
 `snd_wnd = wire_window << snd_wscale`.
 
+## SACK, ICMP errors, RTT histogram
+
+Every SYN and SYN-ACK offers **SACK-permitted**. If the peer does too,
+`sack_ok` is set: an ACK holding out-of-order data carries up to three
+SACK blocks (kind 5), and a retransmission skips bytes those blocks
+already cover instead of resending them (`sack_blocks_sent`,
+`sack_bytes_skipped`). A non-local IPv4 packet with TTL ≤ 1 (other than
+ICMP itself) draws **ICMP Time Exceeded** (type 11, code 0) quoting the
+original header plus up to 8 payload bytes; packets to us are still
+delivered at TTL 1 (`icmp_time_exceeded`). A checksum-valid UDP datagram
+to a local port with no listener draws **ICMP Port Unreachable** (type 3,
+code 3, `icmp_port_unreach`); a bad checksum is dropped with no reply.
+Karn-safe RTT samples are
+counted in `rtt_hist[8]` — `[0,10)`, `[10,20)`, `[20,50)`, `[50,100)`,
+`[100,200)`, `[200,500)`, `[500,1000)`, `≥1000` ms — and exported as
+`"rtt_hist"` in the metrics JSON.
+
 ## Nagle
 
 Off by default. With `usertcp --nagle` (or `stack->nagle = 1`), a new
@@ -123,7 +140,8 @@ without keep-alive still tears down after the response.
 
 - **Counters** on `struct stack`: `rx/tx_packets`, `rx/tx_bytes`,
   `retransmits`, `resets`, `dup_acks`, `fast_retransmits`, `rto_events`,
-  `delayed_acks`, `zwp_probes`
+  `delayed_acks`, `zwp_probes`, `sack_blocks_sent`, `sack_bytes_skipped`,
+  `icmp_time_exceeded`, `rtt_hist[8]`
 - **Per-connection**: `cwnd`, `ssthresh`, `peer_mss`, `wscale`,
   `bytes_sent/acked`, `segs_sent/rexmit`, `max_cwnd_seen`
 - **`stack_dump(s, FILE*)`** — text dump of counters + every active TCB
@@ -160,7 +178,7 @@ TUN or root.
 |---|---|
 | `src/net.{h,c}` | wire-format structs, TCP option kinds, checksums, seq arithmetic |
 | `src/stack.{h,c}` | IPv4 parse/dispatch, ICMP echo, UDP, IP-send path, dump/metrics |
-| `src/tcp.{h,c}` | TCP state machine, options, OOO, Reno, RTO, Nagle, ZWP, delayed ACK |
+| `src/tcp.{h,c}` | TCP state machine, options, SACK, OOO, Reno, RTO, Nagle, ZWP, delayed ACK |
 | `src/trace.{h,c}` | fixed event ring + `stack_dump_trace` |
 | `src/app.{h,c}` | demo apps: UDP echo, TCP echo, HTTP/1.1 keep-alive + admin |
 | `src/pcap.{h,c}` | optional classic pcap writer |
@@ -257,6 +275,7 @@ need no privileges — ideal for CI.
 - RFC 1071 — computing the internet checksum
 - RFC 6298 — RTO computation
 - RFC 5681 — TCP congestion control (Reno)
+- RFC 2018 — TCP Selective Acknowledgement (SACK)
 - RFC 6928 — Increasing TCP's Initial Window (IW10)
 - RFC 6582 — NewReno recovery point
 - RFC 8446 — TLS 1.3

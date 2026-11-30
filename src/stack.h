@@ -62,6 +62,13 @@ struct stack {
     uint64_t dup_acks, fast_retransmits, rto_events;
     uint64_t delayed_acks; /* pure ACKs flushed by the delayed-ACK timer */
     uint64_t zwp_probes;   /* zero-window probe segments sent */
+    uint64_t sack_blocks_sent;   /* SACK blocks attached to ACKs */
+    uint64_t sack_bytes_skipped; /* rexmit bytes skipped as already sacked */
+    uint64_t icmp_time_exceeded; /* ICMP type 11 messages generated */
+    uint64_t icmp_port_unreach;  /* ICMP type 3 code 3 for closed UDP */
+    /* RTT samples (ms), half-open: [0,10) [10,20) [20,50) [50,100)
+     * [100,200) [200,500) [500,1000) [1000, inf). */
+    uint64_t rtt_hist[8];
 };
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,

@@ -22,7 +22,11 @@
  *   - RTO → ssthresh = max(flight/2, 2·MSS), cwnd = MSS, back to slow start
  * Effective send window is min(cwnd, peer rwnd).
  *
- * Learning limits: no SACK, no timestamps. */
+ * SACK (RFC 2018): we always offer SACK-permitted. When the peer does too,
+ * ACKs that are holding out-of-order data carry up to TCP_SACK_MAX_BLOCKS
+ * blocks, and retransmission skips bytes the peer has already sacked.
+ *
+ * Learning limits: no timestamps. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -110,12 +114,15 @@ static uint16_t adv_window(const struct tcp_conn *c, int is_syn) {
     return (uint16_t)wnd;
 }
 
-/* Parse TCP options on SYN/SYN-ACK. Sets *got_mss / *got_ws. */
+/* Parse TCP options. Sets *got_mss / *got_ws / *got_sack. Unknown kinds
+ * are skipped; a truncated option ends the walk (not an error). */
 static void parse_tcp_options(const uint8_t *opt, size_t optlen,
                               uint16_t *mss_out, int *got_mss,
-                              uint8_t *wscale_out, int *got_ws) {
+                              uint8_t *wscale_out, int *got_ws,
+                              int *got_sack) {
     *got_mss = 0;
     *got_ws = 0;
+    *got_sack = 0;
     size_t i = 0;
     while (i < optlen) {
         uint8_t kind = opt[i];
@@ -138,8 +145,72 @@ static void parse_tcp_options(const uint8_t *opt, size_t optlen,
             if (*wscale_out > 14)
                 *wscale_out = 14;
             *got_ws = 1;
+        } else if (kind == TCPOPT_SACK_PERMITTED &&
+                   olen == TCPOLEN_SACK_PERMITTED) {
+            *got_sack = 1;
         }
         i += olen;
+    }
+}
+
+static uint32_t rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Replace sack_rx with the SACK blocks on this segment (kind 5). Inverted
+ * blocks and blocks wholly at or before snd_una are dropped. A segment
+ * with no SACK option leaves the previous set alone. */
+static void parse_sack_blocks(struct tcp_conn *c, const uint8_t *opt,
+                              size_t optlen) {
+    struct {
+        uint32_t left;
+        uint32_t right;
+    } blocks[TCP_SACK_MAX_BLOCKS];
+    int nblocks = 0;
+    int saw = 0;
+    size_t i = 0;
+    while (i < optlen) {
+        uint8_t kind = opt[i];
+        if (kind == TCPOPT_EOL)
+            break;
+        if (kind == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (kind == TCPOPT_SACK && ((olen - 2) % 8) == 0) {
+            if (!saw) {
+                saw = 1;
+                nblocks = 0;
+            }
+            int nb = (olen - 2) / 8;
+            for (int b = 0; b < nb && nblocks < TCP_SACK_MAX_BLOCKS; b++) {
+                const uint8_t *bp = opt + i + 2 + (size_t)b * 8;
+                uint32_t left = rd_be32(bp);
+                uint32_t right = rd_be32(bp + 4);
+                /* right <= left in sequence space (including equality). */
+                if (!seq_lt(left, right))
+                    continue;
+                if (seq_le(right, c->snd_una))
+                    continue;
+                blocks[nblocks].left = left;
+                blocks[nblocks].right = right;
+                nblocks++;
+            }
+        }
+        i += olen;
+    }
+    if (!saw)
+        return;
+    c->sack_rx_count = nblocks;
+    for (int b = 0; b < nblocks; b++) {
+        c->sack_rx[b].left = blocks[b].left;
+        c->sack_rx[b].right = blocks[b].right;
     }
 }
 
@@ -160,10 +231,86 @@ static size_t build_syn_options(uint8_t *opt, size_t optcap, int offer_ws) {
         opt[n++] = TCPOLEN_WS;
         opt[n++] = TCP_WSCALE_SHIFT;
     }
+    /* SACK-permitted (kind 4, length 2). Always offered. */
+    if (n + TCPOLEN_SACK_PERMITTED <= optcap) {
+        opt[n++] = TCPOPT_SACK_PERMITTED;
+        opt[n++] = TCPOLEN_SACK_PERMITTED;
+    }
     /* Pad to 4-byte boundary with NOP, then EOL if needed. */
     while (n % 4 != 0 && n < optcap)
         opt[n++] = TCPOPT_NOP;
     return n;
+}
+
+/* True if any out-of-order segment is buffered. */
+static int ooo_pending(const struct tcp_conn *c) {
+    for (int i = 0; i < TCP_OOO_MAX; i++)
+        if (c->ooo[i].used)
+            return 1;
+    return 0;
+}
+
+/* Merge OOO segments into at most TCP_SACK_MAX_BLOCKS disjoint ranges,
+ * sorted by left edge. Layout: NOP, NOP, kind 5, length 2+8*n, then n
+ * [left, right) pairs in network order. Returns 0 when there is nothing
+ * to report (caller must not attach an empty SACK). */
+static size_t build_sack_options(struct tcp_conn *c, uint8_t *buf, size_t cap,
+                                int *nblocks) {
+    struct {
+        uint32_t left;
+        uint32_t right;
+    } r[TCP_OOO_MAX];
+    int nr = 0;
+    if (nblocks)
+        *nblocks = 0;
+    for (int i = 0; i < TCP_OOO_MAX; i++) {
+        if (!c->ooo[i].used || c->ooo[i].len == 0)
+            continue;
+        r[nr].left = c->ooo[i].seq;
+        r[nr].right = c->ooo[i].seq + c->ooo[i].len;
+        nr++;
+    }
+    if (nr == 0)
+        return 0;
+    for (int i = 1; i < nr; i++) {
+        uint32_t left = r[i].left;
+        uint32_t right = r[i].right;
+        int j = i - 1;
+        while (j >= 0 && seq_lt(left, r[j].left)) {
+            r[j + 1] = r[j];
+            j--;
+        }
+        r[j + 1].left = left;
+        r[j + 1].right = right;
+    }
+    int w = 0;
+    for (int i = 0; i < nr; i++) {
+        if (w > 0 && seq_le(r[i].left, r[w - 1].right)) {
+            if (seq_gt(r[i].right, r[w - 1].right))
+                r[w - 1].right = r[i].right;
+        } else {
+            r[w++] = r[i];
+        }
+    }
+    nr = w;
+    if (nr > TCP_SACK_MAX_BLOCKS)
+        nr = TCP_SACK_MAX_BLOCKS;
+    size_t need = 4u + 8u * (size_t)nr;
+    if (nr == 0 || need > cap)
+        return 0;
+    buf[0] = TCPOPT_NOP;
+    buf[1] = TCPOPT_NOP;
+    buf[2] = TCPOPT_SACK;
+    buf[3] = (uint8_t)(2 + 8 * nr);
+    for (int i = 0; i < nr; i++) {
+        uint32_t left = htonl(r[i].left);
+        uint32_t right = htonl(r[i].right);
+        memcpy(buf + 4 + (size_t)i * 8, &left, 4);
+        memcpy(buf + 8 + (size_t)i * 8, &right, 4);
+    }
+    if (nblocks)
+        *nblocks = nr;
+    return need;
 }
 
 static uint32_t flight_bytes(const struct tcp_conn *c) {
@@ -255,20 +402,30 @@ static uint16_t pick_ephemeral(struct stack *s) {
 
 /* ---- segment emission ----------------------------------------------- */
 
-/* Emit a segment. `opt`/`optlen` are only used on SYN/SYN-ACK (options
- * live between the fixed header and the payload). */
+/* Emit a segment. `opt`/`optlen` sit between the fixed header and the
+ * payload (SYN options, or a SACK block list). When `opt` is NULL, an
+ * ACK that is holding OOO data may grow a SACK option here so every ACK
+ * path (dup ACK, data ACK, delayed ACK) picks it up. Not attached to
+ * SYN or RST — SYN already carries SACK-permitted from build_syn_options. */
 static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
                        const uint8_t *data, size_t dlen, int is_rexmit,
                        const uint8_t *opt, size_t optlen) {
     uint8_t seg[sizeof(struct tcp_hdr) + 40 + TCP_MSS];
+    uint8_t sack_buf[40];
+    int sack_blocks = 0;
     size_t mss_cap = eff_mss(c);
     if (dlen > mss_cap)
         dlen = mss_cap;
+    if (opt == NULL && (flags & TCP_ACK) && !(flags & (TCP_RST | TCP_SYN)) &&
+        c->sack_ok && ooo_pending(c)) {
+        optlen = build_sack_options(c, sack_buf, sizeof(sack_buf), &sack_blocks);
+        if (optlen)
+            opt = sack_buf;
+    }
+    if (opt == NULL)
+        optlen = 0;
     if (optlen > 40)
         optlen = 40;
-    /* Options only legal with SYN (we never put them elsewhere). */
-    if (!(flags & TCP_SYN))
-        optlen = 0;
     /* Pad option length to 4. */
     size_t optpad = (optlen + 3u) & ~3u;
     if (optpad > 40)
@@ -288,8 +445,10 @@ static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
     t->flags = flags;
     t->window = htons(adv_window(c, (flags & TCP_SYN) != 0));
     t->urg_ptr = 0;
-    if (optlen)
+    if (optlen && opt)
         memcpy(seg + sizeof(*t), opt, optlen);
+    if (sack_blocks > 0)
+        c->stack->sack_blocks_sent += (uint64_t)sack_blocks;
     /* Remaining pad bytes already zeroed (NOP=1 is fine; 0=EOL also ok). */
     if (dlen)
         memcpy(seg + hdr_len, data, dlen);
@@ -382,6 +541,20 @@ static void rtt_sample(struct tcp_conn *c, uint32_t now_ms) {
     int32_t r = (int32_t)(now_ms - c->rtt_start_ms);
     if (r < 0)
         r = 0;
+    /* Half-open ms buckets: [0,10) [10,20) [20,50) [50,100)
+     * [100,200) [200,500) [500,1000) [1000, inf). 0 ms → bucket 0;
+     * exactly 10 ms → bucket 1. */
+    if (c->stack) {
+        static const int32_t edge[] = {10, 20, 50, 100, 200, 500, 1000};
+        int b = 7;
+        for (int i = 0; i < 7; i++) {
+            if (r < edge[i]) {
+                b = i;
+                break;
+            }
+        }
+        c->stack->rtt_hist[b]++;
+    }
     if (!c->srtt_valid) {
         c->srtt_ms = r;
         c->rttvar_ms = r / 2;
@@ -402,6 +575,104 @@ static void rtt_sample(struct tcp_conn *c, uint32_t now_ms) {
 
 /* ---- send path ------------------------------------------------------ */
 
+/* Bytes of [from, to) covered by peer SACK blocks (overlaps counted once). */
+static uint32_t sacked_bytes(const struct tcp_conn *c, uint32_t from,
+                             uint32_t to) {
+    struct {
+        uint32_t left;
+        uint32_t right;
+    } b[TCP_SACK_MAX_BLOCKS];
+    int n = 0;
+    int lim = c->sack_rx_count;
+    if (!seq_lt(from, to))
+        return 0;
+    if (lim > TCP_SACK_MAX_BLOCKS)
+        lim = TCP_SACK_MAX_BLOCKS;
+    for (int i = 0; i < lim; i++) {
+        uint32_t left = c->sack_rx[i].left;
+        uint32_t right = c->sack_rx[i].right;
+        if (seq_lt(left, from))
+            left = from;
+        if (seq_lt(to, right))
+            right = to;
+        if (!seq_lt(left, right))
+            continue;
+        b[n].left = left;
+        b[n].right = right;
+        n++;
+    }
+    for (int i = 1; i < n; i++) {
+        uint32_t left = b[i].left;
+        uint32_t right = b[i].right;
+        int j = i - 1;
+        while (j >= 0 && seq_lt(left, b[j].left)) {
+            b[j + 1] = b[j];
+            j--;
+        }
+        b[j + 1].left = left;
+        b[j + 1].right = right;
+    }
+    uint32_t sum = 0;
+    uint32_t cur_l = 0, cur_r = 0;
+    int have = 0;
+    for (int i = 0; i < n; i++) {
+        if (!have) {
+            cur_l = b[i].left;
+            cur_r = b[i].right;
+            have = 1;
+            continue;
+        }
+        if (seq_le(b[i].left, cur_r)) {
+            if (seq_gt(b[i].right, cur_r))
+                cur_r = b[i].right;
+        } else {
+            sum += cur_r - cur_l;
+            cur_l = b[i].left;
+            cur_r = b[i].right;
+        }
+    }
+    if (have)
+        sum += cur_r - cur_l;
+    return sum;
+}
+
+static int sack_covers(const struct tcp_conn *c, uint32_t seq) {
+    int lim = c->sack_rx_count;
+    if (lim > TCP_SACK_MAX_BLOCKS)
+        lim = TCP_SACK_MAX_BLOCKS;
+    for (int i = 0; i < lim; i++) {
+        if (seq_le(c->sack_rx[i].left, seq) && seq_lt(seq, c->sack_rx[i].right))
+            return 1;
+    }
+    return 0;
+}
+
+/* End of the contiguous sacked run that contains p, not past `limit`. */
+static uint32_t sack_skip_end(const struct tcp_conn *c, uint32_t p,
+                              uint32_t limit) {
+    uint32_t skip_to = p;
+    int lim = c->sack_rx_count;
+    int moved = 1;
+    if (lim > TCP_SACK_MAX_BLOCKS)
+        lim = TCP_SACK_MAX_BLOCKS;
+    while (moved) {
+        moved = 0;
+        for (int i = 0; i < lim; i++) {
+            if (seq_le(c->sack_rx[i].left, skip_to) &&
+                seq_lt(skip_to, c->sack_rx[i].right)) {
+                uint32_t edge = c->sack_rx[i].right;
+                if (seq_lt(limit, edge))
+                    edge = limit;
+                if (seq_gt(edge, skip_to)) {
+                    skip_to = edge;
+                    moved = 1;
+                }
+            }
+        }
+    }
+    return skip_to;
+}
+
 /* Emit every segment the window now permits: a pending SYN / SYN-ACK,
  * buffered data in MSS chunks, then a queued FIN. Also used for
  * retransmission — the caller rewinds snd_nxt to snd_una and calls back
@@ -421,7 +692,13 @@ static void tcp_send_pending(struct tcp_conn *c) {
             flight_limit = rwnd;
         else
             flight_limit = u32_min(c->cwnd ? c->cwnd : TCP_MSS, rwnd);
-        uint32_t win_end = c->snd_una + flight_limit;
+        /* Sacked bytes have left the network, so they do not consume cwnd.
+         * Without this credit, an RTO (cwnd = 1 MSS) could not emit the
+         * next hole after skipping a full sacked segment. */
+        uint32_t credit = 0;
+        if (c->sack_rx_count > 0 && seq_lt(c->snd_una, p))
+            credit = sacked_bytes(c, c->snd_una, p);
+        uint32_t win_end = c->snd_una + flight_limit + credit;
 
         /* Active open: bare SYN.
          * Advance snd_nxt *before* emit so re-entrant input (e.g. two stacks
@@ -464,6 +741,22 @@ static void tcp_send_pending(struct tcp_conn *c) {
         uint32_t data_end = c->snd_data_seq + (uint32_t)c->sndbuf_len;
         if (seq_lt(p, data_end)) { /* unsent or to-retransmit data at p */
             int is_rexmit = seq_lt(p, c->snd_max);
+
+            /* Retransmit only holes. A byte the peer has SACKed is not
+             * resent: snd_nxt jumps to the end of that contiguous run
+             * (min of the block's right edge, data_end, and snd_max — never
+             * past a FIN, and never into fresh unsent data). */
+            if (is_rexmit && c->sack_rx_count > 0 && sack_covers(c, p)) {
+                uint32_t limit = data_end;
+                if (seq_lt(c->snd_max, limit))
+                    limit = c->snd_max;
+                uint32_t skip_to = sack_skip_end(c, p, limit);
+                if (!seq_gt(skip_to, p))
+                    break;
+                c->stack->sack_bytes_skipped += (uint64_t)(skip_to - p);
+                c->snd_nxt = skip_to;
+                continue;
+            }
 
             /* Zero window: probe with 1 byte on first sighting or when the
              * ZWP timer forces it; otherwise wait (no 1-byte spin). */
@@ -540,6 +833,10 @@ static void tcp_send_pending(struct tcp_conn *c) {
 
         break;
     }
+    /* A SACK skip can advance snd_nxt without emitting. Keep the timer
+     * armed while anything remains unacknowledged. */
+    if (!c->rto_running && c->snd_una != c->snd_nxt)
+        rto_arm(c);
 }
 
 /* ---- public app API ------------------------------------------------- */
@@ -617,6 +914,7 @@ struct tcp_conn *tcp_connect(struct stack *s, uint32_t remote_ip,
     c->snd_wscale = 0;
     c->rcv_wscale = 0;
     c->wscale_ok = 0;
+    c->sack_ok = 0; /* memset in conn_alloc; explicit for the handshake */
     c->rto_ms = RTO_INITIAL_MS;
     cc_init(c);
     tcp_set_state(c, TCP_SYN_SENT);
@@ -734,6 +1032,20 @@ static void ack_update(struct tcp_conn *c, uint32_t ack, int *syn_acked,
         c->bytes_acked += popped;
     }
     c->snd_una = ack;
+
+    /* Drop SACK blocks the cumulative ACK has now covered. */
+    int kept = 0;
+    int nrx = c->sack_rx_count;
+    if (nrx > TCP_SACK_MAX_BLOCKS)
+        nrx = TCP_SACK_MAX_BLOCKS;
+    for (int i = 0; i < nrx; i++) {
+        if (seq_le(c->sack_rx[i].right, ack))
+            continue;
+        if (kept != i)
+            c->sack_rx[kept] = c->sack_rx[i];
+        kept++;
+    }
+    c->sack_rx_count = kept;
 }
 
 /* Store an out-of-order segment. Drops on full queue, exact duplicate, or
@@ -908,15 +1220,16 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
 
         uint16_t peer_mss = 0;
         uint8_t peer_ws = 0;
-        int got_mss = 0, got_ws = 0;
+        int got_mss = 0, got_ws = 0, got_sack = 0;
         if (optlen)
             parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
-                              &got_ws);
+                              &got_ws, &got_sack);
         if (got_mss && peer_mss > 0) {
             c->peer_mss = peer_mss;
             trace_event(c->stack, c, TRACE_OPT, "peer_mss=%u", peer_mss);
         }
         finish_wscale(c, got_ws, peer_ws);
+        c->sack_ok = got_sack;
 
         c->irs = seq;
         c->rcv_nxt = seq + 1;
@@ -925,6 +1238,8 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
 
         int syn_acked = 0, fin_acked = 0;
         ack_update(c, ack, &syn_acked, &fin_acked);
+        if (optlen)
+            parse_sack_blocks(c, opt, optlen);
         if (c->rtt_timing && seq_ge(ack, c->rtt_seq)) {
             rtt_sample(c, c->stack->now_ms);
             c->rtt_timing = 0;
@@ -968,6 +1283,12 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
         tcp_send_pending(c);
         return;
     }
+
+    /* SACK blocks (kind 5) on any segment replace sack_rx. Parsed before
+     * ACK processing so a dup-ACK / fast retransmit sees them; ack_update
+     * then drops blocks the new cumulative ACK has covered. */
+    if (optlen)
+        parse_sack_blocks(c, opt, optlen);
 
     if (flags & TCP_ACK) {
         if (seq_gt(ack, c->snd_nxt)) {
@@ -1118,14 +1439,18 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
         c->snd_wscale = 0;
         c->rcv_wscale = 0;
         c->wscale_ok = 0;
+        c->sack_ok = 0;
 
         /* Parse SYN options before emitting SYN-ACK. */
         uint16_t peer_mss = 0;
         uint8_t peer_ws = 0;
-        int got_mss = 0, got_ws = 0;
-        if (optlen)
+        int got_mss = 0, got_ws = 0, got_sack = 0;
+        if (optlen) {
             parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
-                              &got_ws);
+                              &got_ws, &got_sack);
+            parse_sack_blocks(c, opt, optlen);
+        }
+        c->sack_ok = got_sack;
         if (got_mss && peer_mss > 0) {
             c->peer_mss = peer_mss;
             trace_event(s, c, TRACE_OPT, "peer_mss=%u", peer_mss);

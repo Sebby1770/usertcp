@@ -8,13 +8,15 @@ adds the tests + debugging workflow that proves it works.
 ## Progress
 
 - ✅ **M0** TUN read loop
-- ✅ **M1** IPv4 parsing + ICMP echo (`ping` replies)
-- ✅ **M2** UDP echo (port 7, pseudo-header checksum)
+- ✅ **M1** IPv4 parsing + ICMP echo (`ping` replies) + **ICMP Time
+  Exceeded** for non-local TTL ≤ 1
+- ✅ **M2** UDP echo (port 7, pseudo-header checksum) + **ICMP Port
+  Unreachable** for a closed local UDP port
 - ✅ **M3** TCP three-way handshake
 - ✅ **M4** TCP data transfer (reliable, RTO per RFC 6298, Karn's algorithm)
 - ✅ **M5** TCP teardown (FIN dance, TIME_WAIT)
 - ✅ **M6** Sliding window — send window, receive OOO reassembly, **MSS
-  + window-scale options**, zero-window probe
+  + window-scale options**, zero-window probe, **SACK (RFC 2018)**
 - ✅ **M7** Congestion control (Reno) — IW10, slow start, congestion
   avoidance, fast retransmit/recovery, RTO → slow start (RFC 5681)
 - ✅ **M8** Multi-connection demux by 4-tuple + **active open
@@ -24,7 +26,8 @@ adds the tests + debugging workflow that proves it works.
 - ⏳ **M10** TLS → HTTPS
 - 🟡 **M11** Observability — `stack_dump`, counters, admin HTTP,
   **JSON metrics**, **structured event ring** (`/_admin/trace`), pcap,
-  `--verbose` / `--trace` / `--delayed-ack`; histograms still open
+  `--verbose` / `--trace` / `--delayed-ack`; **RTT histogram** done,
+  segment-size histogram still open
 
 The protocol core is unit-tested on the host with no TUN and no root
 (`make test`).
@@ -108,8 +111,8 @@ Corrupt outgoing checksum and confirm Linux drops it.
 **Debugging.** `tcpdump -i tun0 icmp -X`; Wireshark "Bad checksum"
 highlight.
 
-**Stretch.** ICMP timestamp; basic fragmentation reassembly; respond
-to traceroute with ICMP Time Exceeded for low-TTL packets.
+**Stretch.** ICMP timestamp; basic fragmentation reassembly; ~~respond
+to traceroute with ICMP Time Exceeded for low-TTL packets~~ ✅ (v0.6).
 
 ---
 
@@ -255,7 +258,7 @@ With `netem delay 50ms`, watch BDP-limited rate.
 **Debugging.** Wireshark TCP Stream Graph → Window Scaling;
 `ss -tinm`.
 
-**Stretch.** ~~Window scaling option~~ ✅ (v0.4); SACK (RFC 2018).
+**Stretch.** ~~Window scaling option~~ ✅ (v0.4); ~~SACK (RFC 2018)~~ ✅ (v0.6).
 
 ---
 
@@ -369,7 +372,8 @@ Wireshark to decrypt the capture.
 3. `/_admin/connections` endpoint with live TCB state. ✅
 4. `/_admin/metrics` JSON counters + brief per-conn stats. ✅
 5. Counters: bytes in/out, retransmits, dup ACKs, RTO hits,
-   delayed ACKs, ZWP probes. ✅ Histograms: RTT, segment size. ⏳
+   delayed ACKs, ZWP probes. ✅ **RTT histogram** ✅ (v0.6).
+   Segment-size histogram still open.
 
 **Stretch.** Built-in REPL; Perfetto/Chrome-trace integration for
 packet-flow flame graphs.

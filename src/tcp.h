@@ -48,6 +48,9 @@ enum tcp_state {
 #define TCP_OOO_MAX 8
 #define TCP_OOO_SEG 1460
 
+/* RFC 2018 SACK blocks carried on one ACK (and stored from the peer). */
+#define TCP_SACK_MAX_BLOCKS 3
+
 /* Delayed ACK hold time (only when stack->delayed_ack is enabled). */
 #define TCP_DELAYED_ACK_MS 40u
 
@@ -122,6 +125,13 @@ struct tcp_conn {
     uint8_t  rcv_wscale; /* scale we apply when advertising      */
     int      wscale_ok;  /* both sides offered Window Scale      */
     uint16_t peer_mss;   /* peer MSS, or TCP_DEFAULT_PEER_MSS    */
+    int      sack_ok;    /* peer advertised SACK-permitted (we always advertise it) */
+    /* [left, right) sequence ranges the peer has, from the latest SACK. */
+    struct {
+        uint32_t left;
+        uint32_t right;
+    } sack_rx[TCP_SACK_MAX_BLOCKS];
+    int sack_rx_count;
 
     /* Send buffer: unacknowledged + unsent app bytes. sndbuf[0] carries
      * sequence number snd_data_seq; bytes are popped from the front as they

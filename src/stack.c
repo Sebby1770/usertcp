@@ -46,6 +46,23 @@ void stack_dump(struct stack *s, FILE *out) {
             (unsigned long long)s->delayed_acks,
             (unsigned long long)s->zwp_probes);
     fprintf(out,
+            "sack_blocks_sent=%llu sack_bytes_skipped=%llu "
+            "icmp_time_exceeded=%llu icmp_port_unreach=%llu\n",
+            (unsigned long long)s->sack_blocks_sent,
+            (unsigned long long)s->sack_bytes_skipped,
+            (unsigned long long)s->icmp_time_exceeded,
+            (unsigned long long)s->icmp_port_unreach);
+    fprintf(out,
+            "rtt_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)s->rtt_hist[0],
+            (unsigned long long)s->rtt_hist[1],
+            (unsigned long long)s->rtt_hist[2],
+            (unsigned long long)s->rtt_hist[3],
+            (unsigned long long)s->rtt_hist[4],
+            (unsigned long long)s->rtt_hist[5],
+            (unsigned long long)s->rtt_hist[6],
+            (unsigned long long)s->rtt_hist[7]);
+    fprintf(out,
             "now_ms=%u delayed_ack=%d window_scale=%d nagle=%d trace=%d\n\n",
             s->now_ms, s->delayed_ack, s->window_scale, s->nagle, s->trace);
 
@@ -63,8 +80,9 @@ void stack_dump(struct stack *s, FILE *out) {
         fprintf(out, "  snd_una=%u snd_nxt=%u rcv_nxt=%u snd_wnd=%u\n",
                 c->snd_una, c->snd_nxt, c->rcv_nxt, c->snd_wnd);
         fprintf(out,
-                "  peer_mss=%u wscale_ok=%d snd_wscale=%u rcv_wscale=%u\n",
-                c->peer_mss, c->wscale_ok, c->snd_wscale, c->rcv_wscale);
+                "  peer_mss=%u wscale_ok=%d snd_wscale=%u rcv_wscale=%u sack_ok=%d\n",
+                c->peer_mss, c->wscale_ok, c->snd_wscale, c->rcv_wscale,
+                c->sack_ok);
         fprintf(out,
                 "  cwnd=%u ssthresh=%u dup_acks=%d in_fr=%d recover=%u "
                 "max_cwnd=%u\n",
@@ -98,6 +116,9 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         "\"dup_acks\":%llu,\"fast_retransmits\":%llu,"
         "\"rto_events\":%llu,\"delayed_acks\":%llu,"
         "\"zwp_probes\":%llu,"
+        "\"sack_blocks_sent\":%llu,\"sack_bytes_skipped\":%llu,"
+        "\"icmp_time_exceeded\":%llu,\"icmp_port_unreach\":%llu,"
+        "\"rtt_hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
         "\"delayed_ack\":%s,\"window_scale\":%s,\"nagle\":%s,"
         "\"trace\":%s,\"now_ms\":%u,\"connections\":[",
         (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
@@ -108,6 +129,14 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         (unsigned long long)s->rto_events,
         (unsigned long long)s->delayed_acks,
         (unsigned long long)s->zwp_probes,
+        (unsigned long long)s->sack_blocks_sent,
+        (unsigned long long)s->sack_bytes_skipped,
+        (unsigned long long)s->icmp_time_exceeded,
+        (unsigned long long)s->icmp_port_unreach,
+        (unsigned long long)s->rtt_hist[0], (unsigned long long)s->rtt_hist[1],
+        (unsigned long long)s->rtt_hist[2], (unsigned long long)s->rtt_hist[3],
+        (unsigned long long)s->rtt_hist[4], (unsigned long long)s->rtt_hist[5],
+        (unsigned long long)s->rtt_hist[6], (unsigned long long)s->rtt_hist[7],
         s->delayed_ack ? "true" : "false",
         s->window_scale ? "true" : "false", s->nagle ? "true" : "false",
         s->trace ? "true" : "false", s->now_ms);
@@ -181,6 +210,34 @@ void stack_send_ip(struct stack *s, uint32_t dst, uint8_t proto,
 }
 
 /* ---- ICMP ----------------------------------------------------------- */
+
+/* ICMP error. Quote the original IP header plus the first 8 payload bytes,
+ * and never more than 28 bytes total (RFC 792). */
+static void send_icmp_error(struct stack *s, const uint8_t *pkt, size_t pkt_len,
+                            uint8_t type, uint8_t code) {
+    size_t quote = pkt_len;
+    if (quote > 28)
+        quote = 28;
+    uint8_t msg[sizeof(struct icmp_hdr) + 28];
+    memset(msg, 0, sizeof(msg));
+    struct icmp_hdr *icmp = (struct icmp_hdr *)msg;
+    icmp->type = type;
+    icmp->code = code;
+    if (quote)
+        memcpy(msg + sizeof(*icmp), pkt, quote);
+    size_t mlen = sizeof(*icmp) + quote;
+    icmp->checksum = 0;
+    icmp->checksum = htons(inet_checksum(msg, mlen));
+    stack_send_ip(s, ((const struct ipv4_hdr *)pkt)->src, IP_PROTO_ICMP, msg,
+                  mlen);
+}
+
+static void send_icmp_time_exceeded(struct stack *s, const uint8_t *pkt,
+                                    size_t pkt_len) {
+    send_icmp_error(s, pkt, pkt_len, ICMP_TIME_EXCEEDED, 0);
+    s->icmp_time_exceeded++;
+}
+
 static void handle_icmp(struct stack *s, uint32_t src, const uint8_t *msg,
                         size_t len) {
     if (len < sizeof(struct icmp_hdr))
@@ -237,7 +294,8 @@ ssize_t udp_send(struct stack *s, uint32_t dst_ip, uint16_t dst_port,
 }
 
 static void handle_udp(struct stack *s, uint32_t src, uint32_t dst,
-                       const uint8_t *seg, size_t len) {
+                       const uint8_t *seg, size_t len, const uint8_t *pkt,
+                       size_t pkt_len) {
     if (len < sizeof(struct udp_hdr))
         return;
     const struct udp_hdr *u = (const struct udp_hdr *)seg;
@@ -258,7 +316,11 @@ static void handle_udp(struct stack *s, uint32_t src, uint32_t dst,
             return;
         }
     }
-    /* No listener: a real host would send ICMP port-unreachable. */
+    /* Closed UDP port: Destination Unreachable / Port Unreachable. A bad
+     * checksum already returned above, so we do not answer garbage. */
+    send_icmp_error(s, pkt, pkt_len, ICMP_DEST_UNREACHABLE,
+                    ICMP_PORT_UNREACHABLE);
+    s->icmp_port_unreach++;
 }
 
 /* ---- IPv4 dispatch -------------------------------------------------- */
@@ -287,9 +349,14 @@ void stack_input(struct stack *s, const uint8_t *pkt, size_t len) {
     if ((frag & IP_MF) || (frag & IP_FRAG_OFFSET_MASK))
         return;
 
-    /* Only packets addressed to us. */
-    if (ip->dst != s->local_ip)
+    /* Not for us. TTL already exhausted on a non-ICMP packet: Time Exceeded
+     * (traceroute). ICMP is not answered with Time Exceeded. Packets
+     * addressed to us are still delivered at ttl 1. */
+    if (ip->dst != s->local_ip) {
+        if (ip->ttl <= 1 && ip->proto != IP_PROTO_ICMP)
+            send_icmp_time_exceeded(s, pkt, total);
         return;
+    }
 
     const uint8_t *payload = pkt + ihl;
     size_t plen = total - ihl;
@@ -299,7 +366,7 @@ void stack_input(struct stack *s, const uint8_t *pkt, size_t len) {
         handle_icmp(s, ip->src, payload, plen);
         break;
     case IP_PROTO_UDP:
-        handle_udp(s, ip->src, ip->dst, payload, plen);
+        handle_udp(s, ip->src, ip->dst, payload, plen, pkt, total);
         break;
     case IP_PROTO_TCP:
         tcp_input(s, ip->src, ip->dst, payload, plen);

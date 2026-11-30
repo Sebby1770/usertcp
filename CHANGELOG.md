@@ -3,6 +3,40 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-11-30
+
+### Added
+- **ICMP Port Unreachable** (type 3, code 3) when a checksum-valid UDP
+  datagram arrives for a local port with no listener. Bad checksums stay
+  silent. The quote matches Time Exceeded: original IP header plus up to
+  8 payload bytes. Counter: `icmp_port_unreach`, also in the metrics JSON.
+
+### Tests
+- Closed UDP port 9, quote of the original header, and a corrupt checksum
+  that produces no ICMP.
+
+## [0.6.0] - 2026-11-30
+
+### Added
+- **SACK (RFC 2018)**: every SYN/SYN-ACK advertises SACK-permitted. If the
+  peer does too, `sack_ok` is set. An ACK that is holding out-of-order
+  data carries up to 3 SACK blocks (kind 5); an empty OOO queue does not.
+  On retransmit, bytes covered by the peer's SACK blocks are skipped and
+  the next hole is sent. Counters: `sack_blocks_sent`, `sack_bytes_skipped`.
+- **ICMP Time Exceeded** (type 11, code 0) for a non-local IPv4 packet
+  with TTL ≤ 1. Not generated for ICMP, and not for packets addressed to
+  us (those are still delivered at TTL 1). The quote is the original IP
+  header plus up to 8 payload bytes. Counter: `icmp_time_exceeded`.
+- **RTT histogram**: `rtt_sample` bins Karn-safe samples into `rtt_hist[8]`
+  (`[0,10)`, `[10,20)`, `[20,50)`, `[50,100)`, `[100,200)`, `[200,500)`,
+  `[500,1000)`, `≥1000` ms). Metrics JSON exports `"rtt_hist":[…]`.
+
+### Tests
+- SACK-permitted on SYN-ACK, no SACK on an in-order ACK, SACK block for
+  an OOO gap, retransmit skip of a sacked segment, ICMP Time Exceeded,
+  and a 15 ms RTT sample in the `[10, 20)` bucket.
+- Host suite: 248 checks (was 187).
+
 ## [0.5.0] - 2026-08-22
 
 ### Added

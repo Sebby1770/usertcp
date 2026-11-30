@@ -46,8 +46,11 @@ struct icmp_hdr {
     uint16_t seq;
 } __attribute__((packed));
 
-#define ICMP_ECHO_REQUEST 8
-#define ICMP_ECHO_REPLY   0
+#define ICMP_ECHO_REPLY       0
+#define ICMP_DEST_UNREACHABLE 3
+#define ICMP_PORT_UNREACHABLE 3 /* code for ICMP_DEST_UNREACHABLE */
+#define ICMP_ECHO_REQUEST     8
+#define ICMP_TIME_EXCEEDED    11
 
 /* ---- UDP (RFC 768), 8-byte header ----------------------------------- */
 struct udp_hdr {
@@ -80,12 +83,15 @@ struct tcp_hdr {
 #define TCP_URG 0x20
 
 /* TCP options (RFC 9293 §3.2). */
-#define TCPOPT_EOL  0
-#define TCPOPT_NOP  1
-#define TCPOPT_MSS  2
-#define TCPOPT_WS   3
-#define TCPOLEN_MSS 4
-#define TCPOLEN_WS  3
+#define TCPOPT_EOL            0
+#define TCPOPT_NOP            1
+#define TCPOPT_MSS            2
+#define TCPOPT_WS             3
+#define TCPOPT_SACK_PERMITTED 4
+#define TCPOPT_SACK           5
+#define TCPOLEN_MSS            4
+#define TCPOLEN_WS             3
+#define TCPOLEN_SACK_PERMITTED 2
 
 /* ---- Pseudo-header for TCP/UDP checksums (RFC 793 §3.1) -------------- */
 struct pseudo_hdr {

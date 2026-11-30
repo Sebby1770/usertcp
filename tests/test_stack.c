@@ -960,6 +960,11 @@ static void test_metrics_json(struct stack *s) {
     CHECK(strstr(buf, "\"tx_packets\"") != NULL, "has tx_packets");
     CHECK(strstr(buf, "\"connections\"") != NULL, "has connections array");
     CHECK(strstr(buf, "\"delayed_acks\"") != NULL, "has delayed_acks");
+    CHECK(strstr(buf, "\"sack_blocks_sent\"") != NULL, "has sack_blocks_sent");
+    CHECK(strstr(buf, "\"sack_bytes_skipped\"") != NULL, "has sack_bytes_skipped");
+    CHECK(strstr(buf, "\"icmp_time_exceeded\"") != NULL, "has icmp_time_exceeded");
+    CHECK(strstr(buf, "\"icmp_port_unreach\"") != NULL, "has icmp_port_unreach");
+    CHECK(strstr(buf, "\"rtt_hist\":[") != NULL, "has rtt_hist array");
     CHECK(buf[n - 1] == '}', "ends with object close");
 
     /* Tiny buffer must fail cleanly. */
@@ -1088,6 +1093,59 @@ static int opts_have_ws(const uint8_t *opt, size_t optlen, uint8_t *scale_out) {
             if (scale_out)
                 *scale_out = opt[i + 2];
             return 1;
+        }
+        i += olen;
+    }
+    return 0;
+}
+
+/* SACK-permitted (kind 4, length 2), not a length/value byte that happens to be 4. */
+static int opts_have_sack_permitted(const uint8_t *opt, size_t optlen) {
+    size_t i = 0;
+    while (i < optlen) {
+        if (opt[i] == TCPOPT_EOL)
+            break;
+        if (opt[i] == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (opt[i] == TCPOPT_SACK_PERMITTED && olen == TCPOLEN_SACK_PERMITTED)
+            return 1;
+        i += olen;
+    }
+    return 0;
+}
+
+/* First SACK option's first block. Returns the block count, or 0 if absent. */
+static int opts_first_sack(const uint8_t *opt, size_t optlen, uint32_t *left,
+                           uint32_t *right) {
+    size_t i = 0;
+    while (i < optlen) {
+        if (opt[i] == TCPOPT_EOL)
+            break;
+        if (opt[i] == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (opt[i] == TCPOPT_SACK && olen >= 10 && ((olen - 2) % 8) == 0) {
+            const uint8_t *p = opt + i + 2;
+            if (left)
+                *left = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                        ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+            if (right)
+                *right = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) |
+                         ((uint32_t)p[6] << 8) | (uint32_t)p[7];
+            return (olen - 2) / 8;
         }
         i += olen;
     }
@@ -1533,6 +1591,446 @@ static void test_http_head_and_health(struct stack *s) {
     CHECK(saw_404, "unknown path returns 404");
 }
 
+/* ---- v0.6: SACK, ICMP Time Exceeded, RTT histogram ------------------- */
+
+static void test_sack_permitted(struct stack *s) {
+    printf("test_sack_permitted\n");
+    uint16_t cport = 56001;
+    uint32_t client_isn = 30000;
+    uint8_t seg[256], pkt[512];
+
+    /* Client SYN carries no options; we still advertise SACK-permitted. */
+    cap_reset();
+    size_t sl = build_tcp(client_isn, 0, TCP_SYN, cport, APP_TCP_ECHO_PORT,
+                          NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "SYN-ACK for SACK-permitted");
+    if (idx < 0)
+        return;
+    struct tcp_hdr *sa = cap_tcp(idx);
+    CHECK((sa->flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK),
+          "reply is SYN-ACK");
+    size_t doff = TCP_DATA_OFFSET(sa);
+    CHECK(doff > sizeof(*sa), "SYN-ACK has options");
+    const uint8_t *opt = (const uint8_t *)sa + sizeof(*sa);
+    CHECK(opts_have_sack_permitted(opt, doff - sizeof(*sa)),
+          "SYN-ACK options contain SACK-permitted (kind 4)");
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL && c->sack_ok == 0, "sack_ok stays 0 without peer option");
+
+    /* Peer offers SACK-permitted, then in-order data: empty OOO queue must
+     * not attach a SACK option (20-byte TCP header). */
+    uint16_t cport2 = 56002;
+    uint32_t isn2 = 30100;
+    uint8_t sopt[4] = {TCPOPT_SACK_PERMITTED, TCPOLEN_SACK_PERMITTED,
+                       TCPOPT_NOP, TCPOPT_NOP};
+    cap_reset();
+    sl = build_tcp_opts(isn2, 0, TCP_SYN, cport2, APP_TCP_ECHO_PORT, sopt, 2,
+                        NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "SYN-ACK for negotiated SACK");
+    if (idx < 0)
+        return;
+    uint32_t sisn = ntohl(cap_tcp(idx)->seq);
+    struct tcp_conn *c2 = find_conn(s, cport2);
+    CHECK(c2 != NULL && c2->sack_ok, "sack_ok set when peer sends SACK-permitted");
+    if (!c2)
+        return;
+    cap_reset();
+    sl = build_tcp(isn2 + 1, sisn + 1, TCP_ACK, cport2, APP_TCP_ECHO_PORT, NULL,
+                   0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    const char *payload = "in-order";
+    cap_reset();
+    sl = build_tcp(isn2 + 1, sisn + 1, TCP_ACK | TCP_PSH, cport2,
+                   APP_TCP_ECHO_PORT, (const uint8_t *)payload, strlen(payload),
+                   seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int saw_ack = 0, bad_off = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct tcp_hdr *t = cap_tcp(i);
+        if ((t->flags & TCP_ACK) && !(t->flags & TCP_SYN)) {
+            saw_ack = 1;
+            if (TCP_DATA_OFFSET(t) != 20)
+                bad_off = 1;
+        }
+    }
+    CHECK(saw_ack, "in-order data was ACKed");
+    CHECK(!bad_off, "in-order ACK has a 20-byte header (no empty SACK)");
+}
+
+static void test_sack_generate(struct stack *s) {
+    printf("test_sack_generate\n");
+    uint16_t cport = 56003;
+    uint32_t client_isn = 31000;
+    uint8_t seg[256], pkt[512];
+    uint8_t opts[4] = {TCPOPT_SACK_PERMITTED, TCPOLEN_SACK_PERMITTED,
+                       TCPOPT_NOP, TCPOPT_NOP};
+
+    cap_reset();
+    size_t sl = build_tcp_opts(client_isn, 0, TCP_SYN, cport, APP_SINK_PORT,
+                               opts, 2, NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "SYN-ACK for SACK generate");
+    if (idx < 0)
+        return;
+    uint32_t sisn = ntohl(cap_tcp(idx)->seq);
+    struct tcp_conn *c = find_conn(s, cport);
+    CHECK(c != NULL && c->sack_ok, "sack_ok for generate test");
+    if (!c)
+        return;
+
+    cap_reset();
+    sl = build_tcp(client_isn + 1, sisn + 1, TCP_ACK, cport, APP_SINK_PORT,
+                   NULL, 0, seg);
+    stack_input(s, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "SACK generate established");
+
+    /* Gap of 10 bytes, then 4 bytes of OOO payload. */
+    uint32_t gap_seq = client_isn + 1 + 10;
+    uint8_t payload[4] = {9, 8, 7, 6};
+    uint64_t before = s->sack_blocks_sent;
+    cap_reset();
+    sl = build_tcp(gap_seq, sisn + 1, TCP_ACK | TCP_PSH, cport, APP_SINK_PORT,
+                   payload, sizeof(payload), seg);
+    stack_input(s, pkt,
+                build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    int found = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct tcp_hdr *t = cap_tcp(i);
+        if (!(t->flags & TCP_ACK) || (t->flags & TCP_SYN))
+            continue;
+        size_t doff = TCP_DATA_OFFSET(t);
+        if (doff <= sizeof(*t))
+            continue;
+        const uint8_t *opt = (const uint8_t *)t + sizeof(*t);
+        uint32_t left = 0, right = 0;
+        int nb = opts_first_sack(opt, doff - sizeof(*t), &left, &right);
+        if (nb < 1)
+            continue;
+        CHECK(ntohl(t->ack) == client_isn + 1,
+              "cumulative ACK stays at the gap");
+        CHECK(left == gap_seq && right == gap_seq + 4,
+              "first SACK block is [seq, seq+4)");
+        found = 1;
+        break;
+    }
+    CHECK(found, "OOO ACK carries a SACK option (kind 5)");
+    CHECK(s->sack_blocks_sent == before + 1, "sack_blocks_sent counts one block");
+}
+
+static void test_sack_retransmit_skip(void) {
+    printf("test_sack_retransmit_skip\n");
+    /* Private stack so the RTO tick does not retransmit every older TCB
+     * from the shared suite into the capture queue. */
+    static struct stack sk;
+    stack_init(&sk, g_local, cap_output, NULL);
+
+    uint16_t remote_port = 4401;
+    uint16_t lport = 56010;
+    uint32_t peer_isn = 90000;
+    uint8_t seg[128], pkt[256];
+
+    cap_reset();
+    struct tcp_conn *c = tcp_connect(&sk, g_peer, remote_port, lport, NULL,
+                                     NULL, NULL, NULL);
+    CHECK(c != NULL, "tcp_connect for SACK skip");
+    if (!c)
+        return;
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "outbound SYN captured");
+    if (idx < 0)
+        return;
+    uint32_t iss = ntohl(cap_tcp(idx)->seq);
+
+    uint8_t synopts[8] = {
+        TCPOPT_MSS, TCPOLEN_MSS, (uint8_t)(TCP_MSS >> 8),
+        (uint8_t)(TCP_MSS & 0xff), TCPOPT_SACK_PERMITTED,
+        TCPOLEN_SACK_PERMITTED, TCPOPT_NOP, TCPOPT_NOP};
+    cap_reset();
+    size_t sl =
+        build_tcp_opts(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port, lport,
+                       synopts, sizeof(synopts), NULL, 0, seg);
+    stack_input(&sk, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "established after SACK SYN-ACK");
+    CHECK(c->sack_ok, "sack_ok set from SYN-ACK");
+    if (c->state != TCP_ESTABLISHED)
+        return;
+
+    static uint8_t bulk[2 * TCP_MSS + 100];
+    memset(bulk, 'S', sizeof(bulk));
+    cap_reset();
+    ssize_t nsent = tcp_send(c, bulk, sizeof(bulk));
+    CHECK(nsent == (ssize_t)sizeof(bulk), "queued more than 2*MSS");
+
+    uint32_t seqs[4];
+    size_t lens[4];
+    int ns = 0;
+    for (int i = 0; i < cap_count && ns < 4; i++) {
+        size_t dl = cap_tcp_dlen(i);
+        if (dl == 0)
+            continue;
+        seqs[ns] = ntohl(cap_tcp(i)->seq);
+        lens[ns] = dl;
+        ns++;
+    }
+    CHECK(ns >= 3, "at least three data segments in flight");
+    if (ns < 3)
+        return;
+    uint32_t seq1 = seqs[0];
+    uint32_t seq2 = seqs[1]; /* start of segment 2 — the sacked range */
+    uint32_t seq3 = seqs[2]; /* start of segment 3 — the hole to resend */
+    size_t len2 = lens[1];
+    CHECK(seq2 == seq1 + (uint32_t)lens[0], "seg2 follows seg1");
+    CHECK(seq3 == seq2 + (uint32_t)len2, "seg3 follows seg2");
+
+    /* One new cumulative ACK (end of seg1) plus a SACK for all of seg2.
+     * Not three dup ACKs, so fast recovery does not start. On RTO the
+     * walk begins at snd_una == seq2, skips the sacked bytes, and emits
+     * seg3. */
+    uint8_t sackopt[12];
+    sackopt[0] = TCPOPT_NOP;
+    sackopt[1] = TCPOPT_NOP;
+    sackopt[2] = TCPOPT_SACK;
+    sackopt[3] = 2 + 8;
+    uint32_t left_be = htonl(seq2);
+    uint32_t right_be = htonl(seq2 + (uint32_t)len2);
+    memcpy(sackopt + 4, &left_be, 4);
+    memcpy(sackopt + 8, &right_be, 4);
+
+    cap_reset();
+    sl = build_tcp_opts(peer_isn + 1, seq2, TCP_ACK, remote_port, lport,
+                        sackopt, sizeof(sackopt), NULL, 0, seg);
+    stack_input(&sk, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->snd_una == seq2, "snd_una advanced to the start of seg2");
+    CHECK(!c->in_fast_recovery, "single new ACK did not enter fast recovery");
+    CHECK(c->sack_rx_count >= 1, "SACK block stored on the TCB");
+
+    uint64_t skipped_before = sk.sack_bytes_skipped;
+    uint32_t deadline = c->rto_deadline_ms;
+    cap_reset();
+    stack_tick(&sk, deadline + 1);
+
+    int saw_seg2 = 0, saw_seg3 = 0, data_segs = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        if (ip->proto != IP_PROTO_TCP)
+            continue;
+        size_t dl = cap_tcp_dlen(i);
+        if (dl == 0)
+            continue;
+        uint32_t seq = ntohl(cap_tcp(i)->seq);
+        data_segs++;
+        if (seq == seq2)
+            saw_seg2 = 1;
+        if (seq == seq3)
+            saw_seg3 = 1;
+    }
+    CHECK(saw_seg3, "retransmit sequence is the start of seg3");
+    CHECK(!saw_seg2, "sacked seg2 was not retransmitted");
+    CHECK(data_segs == 1, "only the unsacked hole was retransmitted");
+    CHECK(sk.sack_bytes_skipped >= skipped_before + len2,
+          "sack_bytes_skipped covers seg2");
+}
+
+static void ip_set_ttl(uint8_t *pkt, uint8_t ttl) {
+    struct ipv4_hdr *ip = (struct ipv4_hdr *)pkt;
+    ip->ttl = ttl;
+    ip->checksum = 0;
+    ip->checksum = htons(inet_checksum(ip, IPV4_HDR_LEN(ip)));
+}
+
+static void test_icmp_time_exceeded(struct stack *s) {
+    printf("test_icmp_time_exceeded\n");
+    uint32_t other = inet_addr("10.9.9.9");
+    uint8_t payload[8];
+    uint8_t pkt[128];
+    memset(payload, 0xab, sizeof(payload));
+
+    cap_reset();
+    size_t n =
+        build_ip(IP_PROTO_UDP, g_peer, other, payload, sizeof(payload), pkt);
+    ip_set_ttl(pkt, 1);
+    uint64_t before = s->icmp_time_exceeded;
+    stack_input(s, pkt, n);
+    CHECK(s->icmp_time_exceeded == before + 1, "icmp_time_exceeded +1");
+    int idx = cap_find(IP_PROTO_ICMP);
+    CHECK(idx >= 0, "got ICMP Time Exceeded");
+    if (idx >= 0) {
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[idx];
+        size_t ihl = IPV4_HDR_LEN(ip);
+        size_t total = ntohs(ip->total_len);
+        struct icmp_hdr *r = (struct icmp_hdr *)(cap_buf[idx] + ihl);
+        CHECK(r->type == ICMP_TIME_EXCEEDED, "ICMP type 11");
+        CHECK(r->code == 0, "ICMP code 0");
+        CHECK(ip->src == g_local && ip->dst == g_peer, "sent back to the source");
+        CHECK(total > ihl, "ICMP message has a body");
+        CHECK(inet_checksum(r, total - ihl) == 0, "Time Exceeded checksum valid");
+        const uint8_t *quote = (const uint8_t *)r + sizeof(*r);
+        CHECK(total - ihl >= sizeof(*r) + 20, "quote includes the IP header");
+        CHECK(memcmp(quote, pkt, 20) == 0,
+              "quote starts with the original IP header");
+    }
+
+    /* ttl 1 addressed to us is delivered, not answered with type 11. */
+    cap_reset();
+    uint8_t msg[16];
+    memset(msg, 0, sizeof(msg));
+    struct icmp_hdr *echo = (struct icmp_hdr *)msg;
+    echo->type = ICMP_ECHO_REQUEST;
+    echo->id = htons(1);
+    echo->seq = htons(1);
+    memcpy(msg + sizeof(*echo), "ttl1ping", 8);
+    echo->checksum = htons(inet_checksum(msg, sizeof(*echo) + 8));
+    n = build_ip(IP_PROTO_ICMP, g_peer, g_local, msg, sizeof(*echo) + 8, pkt);
+    ip_set_ttl(pkt, 1);
+    before = s->icmp_time_exceeded;
+    stack_input(s, pkt, n);
+    int saw11 = 0, saw_echo = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        if (ip->proto != IP_PROTO_ICMP)
+            continue;
+        struct icmp_hdr *r =
+            (struct icmp_hdr *)(cap_buf[i] + IPV4_HDR_LEN(ip));
+        if (r->type == ICMP_TIME_EXCEEDED)
+            saw11 = 1;
+        if (r->type == ICMP_ECHO_REPLY)
+            saw_echo = 1;
+    }
+    CHECK(!saw11, "ttl 1 to local IP does not generate Time Exceeded");
+    CHECK(saw_echo, "ttl 1 echo to us is still answered");
+    CHECK(s->icmp_time_exceeded == before, "counter unchanged for local ttl 1");
+
+    /* ICMP (even at ttl 1, even if not for us) must not draw Time Exceeded. */
+    cap_reset();
+    n = build_ip(IP_PROTO_ICMP, g_peer, other, msg, sizeof(*echo) + 8, pkt);
+    ip_set_ttl(pkt, 1);
+    before = s->icmp_time_exceeded;
+    stack_input(s, pkt, n);
+    saw11 = 0;
+    for (int i = 0; i < cap_count; i++) {
+        struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[i];
+        if (ip->proto != IP_PROTO_ICMP)
+            continue;
+        struct icmp_hdr *r =
+            (struct icmp_hdr *)(cap_buf[i] + IPV4_HDR_LEN(ip));
+        if (r->type == ICMP_TIME_EXCEEDED)
+            saw11 = 1;
+    }
+    CHECK(!saw11, "ICMP ttl 1 to a non-local dest is not Time Exceeded");
+    CHECK(cap_count == 0, "no reply at all to non-local ICMP");
+    CHECK(s->icmp_time_exceeded == before, "counter unchanged for ICMP input");
+}
+
+static void test_icmp_port_unreach(struct stack *s) {
+    printf("test_icmp_port_unreach\n");
+    uint8_t seg[64];
+    struct udp_hdr *u = (struct udp_hdr *)seg;
+    const char *payload = "closed";
+    size_t plen = strlen(payload);
+    u->src_port = htons(41000);
+    u->dst_port = htons(9); /* discard, no listener */
+    u->length = htons((uint16_t)(sizeof(*u) + plen));
+    u->checksum = 0;
+    memcpy(seg + sizeof(*u), payload, plen);
+    uint16_t cs = l4_checksum(g_peer, g_local, IP_PROTO_UDP, seg,
+                              sizeof(*u) + plen);
+    u->checksum = htons(cs == 0 ? 0xffff : cs);
+
+    uint8_t pkt[128];
+    size_t n = build_ip(IP_PROTO_UDP, g_peer, g_local, seg, sizeof(*u) + plen,
+                        pkt);
+    uint64_t before = s->icmp_port_unreach;
+    cap_reset();
+    stack_input(s, pkt, n);
+
+    int idx = cap_find(IP_PROTO_ICMP);
+    CHECK(idx >= 0, "closed UDP port gets ICMP");
+    if (idx < 0)
+        return;
+    struct ipv4_hdr *ip = (struct ipv4_hdr *)cap_buf[idx];
+    struct icmp_hdr *icmp =
+        (struct icmp_hdr *)(cap_buf[idx] + IPV4_HDR_LEN(ip));
+    size_t icmp_len = ntohs(ip->total_len) - IPV4_HDR_LEN(ip);
+    CHECK(icmp->type == ICMP_DEST_UNREACHABLE, "type is destination unreachable");
+    CHECK(icmp->code == ICMP_PORT_UNREACHABLE, "code is port unreachable");
+    CHECK(inet_checksum(icmp, icmp_len) == 0, "ICMP unreachable checksum valid");
+    CHECK(s->icmp_port_unreach == before + 1, "icmp_port_unreach +1");
+    CHECK(memcmp((uint8_t *)icmp + sizeof(*icmp), pkt, 20) == 0,
+          "quote starts with the original IP header");
+
+    /* A bad checksum must be dropped quietly. */
+    u->checksum = htons(1);
+    n = build_ip(IP_PROTO_UDP, g_peer, g_local, seg, sizeof(*u) + plen, pkt);
+    before = s->icmp_port_unreach;
+    cap_reset();
+    stack_input(s, pkt, n);
+    CHECK(cap_find(IP_PROTO_ICMP) < 0, "bad UDP checksum is silent");
+    CHECK(s->icmp_port_unreach == before, "counter unchanged for bad checksum");
+}
+
+static void test_rtt_hist(void) {
+    printf("test_rtt_hist\n");
+    /* Fresh stack so now_ms starts at 0. A 15 ms sample is bucket 1,
+     * the half-open range [10, 20). */
+    static struct stack rs;
+    stack_init(&rs, g_local, cap_output, NULL);
+
+    uint16_t remote_port = 4402;
+    uint16_t lport = 56011;
+    uint32_t peer_isn = 42;
+    uint8_t seg[128], pkt[256];
+
+    cap_reset();
+    struct tcp_conn *c = tcp_connect(&rs, g_peer, remote_port, lport, NULL,
+                                     NULL, NULL, NULL);
+    CHECK(c != NULL, "rtt_hist connect");
+    if (!c)
+        return;
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "rtt_hist SYN");
+    if (idx < 0)
+        return;
+    uint32_t iss = ntohl(cap_tcp(idx)->seq);
+
+    cap_reset();
+    size_t sl = build_tcp(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port,
+                          lport, NULL, 0, seg);
+    stack_input(&rs, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "rtt_hist established");
+
+    const char *payload = "rtt-sample-15ms";
+    cap_reset();
+    ssize_t nsent = tcp_send(c, payload, strlen(payload));
+    CHECK(nsent == (ssize_t)strlen(payload), "rtt data accepted");
+    CHECK(c->rtt_timing, "Karn sample armed on the new segment");
+    CHECK(rs.now_ms == 0, "clock is still 0 at send");
+
+    stack_tick(&rs, 15);
+    sl = build_tcp(peer_isn + 1, iss + 1 + (uint32_t)strlen(payload), TCP_ACK,
+                   remote_port, lport, NULL, 0, seg);
+    stack_input(&rs, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+
+    uint64_t sum = 0;
+    for (int i = 0; i < 8; i++)
+        sum += rs.rtt_hist[i];
+    CHECK(sum >= 1, "at least one RTT sample recorded");
+    CHECK(rs.rtt_hist[1] >= 1, "15 ms lands in the [10, 20) bucket");
+    CHECK(rs.rtt_hist[1] == 1 && sum == 1, "no other bucket moved");
+
+    char js[2048];
+    size_t jn = stack_metrics_json(&rs, js, sizeof(js));
+    CHECK(jn > 0 && jn == strlen(js), "rtt_hist metrics JSON fits");
+    CHECK(strstr(js, "\"rtt_hist\":[0,1,0,0,0,0,0,0]") != NULL,
+          "metrics JSON exports rtt_hist");
+}
+
 int main(void) {
     g_local = inet_addr("10.0.0.2");
     g_peer = inet_addr("10.0.0.1");
@@ -1576,6 +2074,13 @@ int main(void) {
     test_trace_ring(&s);
     test_tcp_accept(&s);
     test_http_head_and_health(&s);
+
+    test_sack_permitted(&s);
+    test_sack_generate(&s);
+    test_sack_retransmit_skip();
+    test_icmp_time_exceeded(&s);
+    test_icmp_port_unreach(&s);
+    test_rtt_hist();
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
