@@ -3,6 +3,54 @@
 All notable changes to usertcp are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0] - 2026-11-30
+
+### Added
+
+- **TCP timestamps** (RFC 7323), off unless `stack->timestamps` or
+  `usertcp --timestamps`. The SYN carries kind 8 with TSecr 0. A SYN-ACK
+  echoes the peer TSval. `ts_ok` is set only when both sides sent the
+  option; later ACK segments then carry a NOP-padded timestamp ahead of
+  any SACK blocks. `ts_recent` moves forward with a signed 32-bit compare.
+  Old timestamps are kept and are not discarded (no PAWS).
+
+### Tests
+
+- The flag defaults off and a disabled connect sends no kind 8. An enabled
+  SYN has TSecr 0, and the handshake ACK echoes the peer TSval.
+
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- **TCP keepalive** (RFC 1122), off unless `stack->keepalive` or
+  `usertcp --keepalive`. After `keepalive_idle_ms` with nothing in flight
+  (default 2 hours) the stack sends an ACK probe at `snd_nxt - 1`. Further
+  probes follow `keepalive_int_ms` (default 75s). After `keepalive_max`
+  unanswered probes (default 9) the connection is reset. A segment from
+  the peer restarts the idle timer. Counters: `keepalive_probes`,
+  `keepalive_drops`.
+
+### Tests
+
+- No probe before the idle time, probe sequence and empty payload, a peer
+  ACK that cancels the unanswered run, and RST after the probe limit.
+
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- **Segment-size histogram**: `seg_hist[8]` counts payload bytes of emitted
+  TCP data segments (`[1,32)`, `[32,64)`, `[64,128)`, `[128,256)`,
+  `[256,512)`, `[512,1024)`, `[1024,1400)`, `≥1400`). Pure ACKs are
+  omitted. A retransmission is counted again. Metrics JSON exports
+  `"seg_hist"`.
+
+### Tests
+
+- 15-byte and full-MSS sends land in buckets 0 and 7. The handshake
+  does not move the histogram.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

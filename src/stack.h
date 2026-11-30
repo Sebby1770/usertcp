@@ -45,6 +45,11 @@ struct stack {
     int window_scale; /* 0 (default): no WS option; 1: advertise scale */
     int nagle;        /* 0 (default): send immediately; 1: coalesce small */
     int trace;        /* 0 (default): no ring; 1: record trace_event() */
+    int keepalive;    /* 0 (default): no probes; 1: RFC 1122 keepalive */
+    int timestamps;   /* 0 (default): no TS option; 1: RFC 7323 timestamps */
+    uint32_t keepalive_idle_ms; /* quiet time before the first probe */
+    uint32_t keepalive_int_ms;  /* gap between unanswered probes */
+    int keepalive_max;          /* unanswered probes before RST */
 
     struct udp_listener udp_listeners[UDP_MAX_LISTENERS];
     struct tcp_listener tcp_listeners[TCP_MAX_LISTENERS];
@@ -66,9 +71,16 @@ struct stack {
     uint64_t sack_bytes_skipped; /* rexmit bytes skipped as already sacked */
     uint64_t icmp_time_exceeded; /* ICMP type 11 messages generated */
     uint64_t icmp_port_unreach;  /* ICMP type 3 code 3 for closed UDP */
+    uint64_t keepalive_probes;   /* TCP keepalive probes sent */
+    uint64_t keepalive_drops;    /* connections reset after unanswered probes */
     /* RTT samples (ms), half-open: [0,10) [10,20) [20,50) [50,100)
      * [100,200) [200,500) [500,1000) [1000, inf). */
     uint64_t rtt_hist[8];
+    /* Payload bytes of emitted TCP data segments, half-open:
+     * [1,32) [32,64) [64,128) [128,256) [256,512) [512,1024)
+     * [1024,1400) [1400, inf). Pure ACKs are omitted. A retransmit
+     * of the same payload is counted again. */
+    uint64_t seg_hist[8];
 };
 
 void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,

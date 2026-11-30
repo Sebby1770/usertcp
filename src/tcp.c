@@ -26,7 +26,10 @@
  * ACKs that are holding out-of-order data carry up to TCP_SACK_MAX_BLOCKS
  * blocks, and retransmission skips bytes the peer has already sacked.
  *
- * Learning limits: no timestamps. */
+ * Timestamps (RFC 7323) stay off unless stack->timestamps is set. The SYN
+ * and SYN-ACK offer the option; ts_ok is set only when the peer sends one
+ * too. Later ACK segments then carry TSval = now_ms and TSecr = ts_recent.
+ * An older timestamp does not move ts_recent, and it is not discarded. */
 
 /* RTO bounds (ms). RFC 6298 mandates a 1s minimum; we lower it so demos and
  * tests over a near-zero-RTT TUN do not stall for a full second per loss. */
@@ -158,6 +161,37 @@ static uint32_t rd_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static void wr_be32(uint8_t *p, uint32_t value) {
+    uint32_t net = htonl(value);
+    memcpy(p, &net, 4);
+}
+
+/* First timestamp option (kind 8, length 10). Returns 1 and writes TSval. */
+static int parse_timestamp(const uint8_t *opt, size_t optlen, uint32_t *tsval_out) {
+    size_t i = 0;
+    while (i < optlen) {
+        uint8_t kind = opt[i];
+        if (kind == TCPOPT_EOL)
+            break;
+        if (kind == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (kind == TCPOPT_TIMESTAMP && olen == TCPOLEN_TIMESTAMP) {
+            if (tsval_out)
+                *tsval_out = rd_be32(opt + i + 2);
+            return 1;
+        }
+        i += olen;
+    }
+    return 0;
+}
+
 /* Replace sack_rx with the SACK blocks on this segment (kind 5). Inverted
  * blocks and blocks wholly at or before snd_una are dropped. A segment
  * with no SACK option leaves the previous set alone. */
@@ -215,8 +249,10 @@ static void parse_sack_blocks(struct tcp_conn *c, const uint8_t *opt,
 }
 
 /* Build option bytes for an outgoing SYN / SYN-ACK. Returns option length
- * (multiple of 4, padded with NOP/EOL). Max 40. */
-static size_t build_syn_options(uint8_t *opt, size_t optcap, int offer_ws) {
+ * (multiple of 4, padded with NOP). Max 40. Timestamp kind is aligned to
+ * 4 bytes when offered; with the flag off the bytes match the old layout. */
+static size_t build_syn_options(uint8_t *opt, size_t optcap, int offer_ws,
+                                int offer_ts, uint32_t tsval, uint32_t tsecr) {
     size_t n = 0;
     /* MSS */
     if (n + TCPOLEN_MSS <= optcap) {
@@ -236,10 +272,38 @@ static size_t build_syn_options(uint8_t *opt, size_t optcap, int offer_ws) {
         opt[n++] = TCPOPT_SACK_PERMITTED;
         opt[n++] = TCPOLEN_SACK_PERMITTED;
     }
-    /* Pad to 4-byte boundary with NOP, then EOL if needed. */
+    /* RFC 7323: pad so kind 8 starts on a 4-byte boundary, then the
+     * 10-byte option, then pad the tail. Skipped when timestamps are off. */
+    if (offer_ts) {
+        while (n % 4 != 0 && n < optcap)
+            opt[n++] = TCPOPT_NOP;
+        if (n + TCPOLEN_TIMESTAMP <= optcap) {
+            opt[n++] = TCPOPT_TIMESTAMP;
+            opt[n++] = TCPOLEN_TIMESTAMP;
+            wr_be32(opt + n, tsval);
+            n += 4;
+            wr_be32(opt + n, tsecr);
+            n += 4;
+        }
+    }
+    /* Pad to 4-byte boundary with NOP. */
     while (n % 4 != 0 && n < optcap)
         opt[n++] = TCPOPT_NOP;
     return n;
+}
+
+/* NOP NOP + timestamp for an established ACK. 12 bytes, already aligned. */
+static size_t write_ts_option(uint8_t *buf, size_t cap, uint32_t tsval,
+                              uint32_t tsecr) {
+    if (cap < 12)
+        return 0;
+    buf[0] = TCPOPT_NOP;
+    buf[1] = TCPOPT_NOP;
+    buf[2] = TCPOPT_TIMESTAMP;
+    buf[3] = TCPOLEN_TIMESTAMP;
+    wr_be32(buf + 4, tsval);
+    wr_be32(buf + 8, tsecr);
+    return 12;
 }
 
 /* True if any out-of-order segment is buffered. */
@@ -362,6 +426,12 @@ static uint32_t gen_isn(struct stack *s, uint16_t lport, uint16_t rport) {
            ((uint32_t)lport << 16) + rport + (uint32_t)(s->tx_packets * 7u);
 }
 
+static void note_peer_activity(struct tcp_conn *c) {
+    if (c->stack)
+        c->last_rx_ms = c->stack->now_ms;
+    c->ka_unanswered = 0;
+}
+
 static void tcp_notify_close(struct tcp_conn *c) {
     if (c->accepted && !c->closed_notified) {
         c->closed_notified = 1;
@@ -402,6 +472,23 @@ static uint16_t pick_ephemeral(struct stack *s) {
 
 /* ---- segment emission ----------------------------------------------- */
 
+/* Bin payload bytes of one emitted data segment. Half-open:
+ * [1,32) [32,64) [64,128) [128,256) [256,512) [512,1024) [1024,1400) [1400, inf). */
+static void note_seg_hist(struct stack *s, size_t dlen) {
+    static const size_t edge[] = {32, 64, 128, 256, 512, 1024, 1400};
+    int b = 7;
+    int i;
+    if (!s || dlen == 0)
+        return;
+    for (i = 0; i < 7; i++) {
+        if (dlen < edge[i]) {
+            b = i;
+            break;
+        }
+    }
+    s->seg_hist[b]++;
+}
+
 /* Emit a segment. `opt`/`optlen` sit between the fixed header and the
  * payload (SYN options, or a SACK block list). When `opt` is NULL, an
  * ACK that is holding OOO data may grow a SACK option here so every ACK
@@ -411,16 +498,32 @@ static void tcp_output(struct tcp_conn *c, uint32_t seq, uint8_t flags,
                        const uint8_t *data, size_t dlen, int is_rexmit,
                        const uint8_t *opt, size_t optlen) {
     uint8_t seg[sizeof(struct tcp_hdr) + 40 + TCP_MSS];
-    uint8_t sack_buf[40];
+    uint8_t opt_buf[40];
     int sack_blocks = 0;
     size_t mss_cap = eff_mss(c);
     if (dlen > mss_cap)
         dlen = mss_cap;
-    if (opt == NULL && (flags & TCP_ACK) && !(flags & (TCP_RST | TCP_SYN)) &&
-        c->sack_ok && ooo_pending(c)) {
-        optlen = build_sack_options(c, sack_buf, sizeof(sack_buf), &sack_blocks);
-        if (optlen)
-            opt = sack_buf;
+    if (dlen)
+        note_seg_hist(c->stack, dlen);
+    /* Established ACKs may grow a timestamp and then a SACK block list.
+     * SYN already carries its options. RST stays bare. Timestamps off
+     * leaves this path as SACK-only, same bytes as before. */
+    if (opt == NULL && (flags & TCP_ACK) && !(flags & (TCP_RST | TCP_SYN))) {
+        size_t built = 0;
+        if (c->ts_ok)
+            built = write_ts_option(opt_buf, sizeof(opt_buf), c->stack->now_ms,
+                                    c->ts_recent);
+        if (c->sack_ok && ooo_pending(c)) {
+            size_t slen = build_sack_options(c, opt_buf + built,
+                                             sizeof(opt_buf) - built,
+                                             &sack_blocks);
+            if (slen)
+                built += slen;
+        }
+        if (built) {
+            opt = opt_buf;
+            optlen = built;
+        }
     }
     if (opt == NULL)
         optlen = 0;
@@ -707,7 +810,9 @@ static void tcp_send_pending(struct tcp_conn *c) {
             int is_rexmit = seq_lt(p, c->snd_max);
             uint8_t opt[40];
             int offer_ws = c->stack->window_scale;
-            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws);
+            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws,
+                                              c->stack->timestamps,
+                                              c->stack->now_ms, c->ts_recent);
             /* Remember what we offered so negotiation can complete later. */
             if (offer_ws)
                 c->rcv_wscale = TCP_WSCALE_SHIFT;
@@ -726,7 +831,9 @@ static void tcp_send_pending(struct tcp_conn *c) {
             /* Offer WS on SYN-ACK only if we support it (and preferably peer
              * did too — we still emit so both sides can see the option). */
             int offer_ws = c->stack->window_scale;
-            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws);
+            size_t optlen = build_syn_options(opt, sizeof(opt), offer_ws,
+                                              c->stack->timestamps,
+                                              c->stack->now_ms, c->ts_recent);
             if (offer_ws)
                 c->rcv_wscale = TCP_WSCALE_SHIFT;
             c->snd_nxt = c->iss + 1;
@@ -1176,6 +1283,31 @@ static void apply_peer_window(struct tcp_conn *c, uint32_t wire_wnd,
     }
 }
 
+/* Negotiate timestamps only when we offered them and the peer sent one.
+ * ts_recent echoes that TSval. PAWS is not applied. */
+static void finish_timestamps(struct tcp_conn *c, int peer_offered_ts,
+                              uint32_t peer_ts) {
+    if (c->stack->timestamps && peer_offered_ts) {
+        c->ts_ok = 1;
+        c->ts_recent = peer_ts;
+    } else {
+        c->ts_ok = 0;
+    }
+}
+
+/* Keep ts_recent if this TSval is newer or equal in signed 32-bit order.
+ * A missing option, or timestamps that were not negotiated, is a no-op.
+ * The segment is never dropped here. */
+static void note_timestamp(struct tcp_conn *c, const uint8_t *opt, size_t optlen) {
+    uint32_t peer_ts = 0;
+    if (!c->ts_ok || !opt || optlen == 0)
+        return;
+    if (!parse_timestamp(opt, optlen, &peer_ts))
+        return;
+    if ((int32_t)(peer_ts - c->ts_recent) >= 0)
+        c->ts_recent = peer_ts;
+}
+
 /* Finalize window-scale negotiation once both sides' offers are known. */
 static void finish_wscale(struct tcp_conn *c, int peer_offered_ws,
                           uint8_t peer_scale) {
@@ -1220,15 +1352,19 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
 
         uint16_t peer_mss = 0;
         uint8_t peer_ws = 0;
-        int got_mss = 0, got_ws = 0, got_sack = 0;
-        if (optlen)
+        uint32_t peer_ts = 0;
+        int got_mss = 0, got_ws = 0, got_sack = 0, got_ts = 0;
+        if (optlen) {
             parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
                               &got_ws, &got_sack);
+            got_ts = parse_timestamp(opt, optlen, &peer_ts);
+        }
         if (got_mss && peer_mss > 0) {
             c->peer_mss = peer_mss;
             trace_event(c->stack, c, TRACE_OPT, "peer_mss=%u", peer_mss);
         }
         finish_wscale(c, got_ws, peer_ws);
+        finish_timestamps(c, got_ts, peer_ts);
         c->sack_ok = got_sack;
 
         c->irs = seq;
@@ -1247,6 +1383,7 @@ static void segment_arrives_syn_sent(struct tcp_conn *c, uint32_t seq,
         rto_stop(c);
 
         tcp_set_state(c, TCP_ESTABLISHED);
+        note_peer_activity(c);
         c->accepted = 1;
         if (c->on_connected)
             c->on_connected(c, c->user);
@@ -1267,6 +1404,9 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
                                  optlen);
         return;
     }
+
+    /* Any segment from the peer proves it is alive, including a pure ACK. */
+    note_peer_activity(c);
 
     /* RST: abort if it falls in the receive window. */
     if (flags & TCP_RST) {
@@ -1289,6 +1429,7 @@ static void segment_arrives(struct tcp_conn *c, uint32_t seq, uint32_t ack,
      * then drops blocks the new cumulative ACK has covered. */
     if (optlen)
         parse_sack_blocks(c, opt, optlen);
+    note_timestamp(c, opt, optlen);
 
     if (flags & TCP_ACK) {
         if (seq_gt(ack, c->snd_nxt)) {
@@ -1444,10 +1585,12 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
         /* Parse SYN options before emitting SYN-ACK. */
         uint16_t peer_mss = 0;
         uint8_t peer_ws = 0;
-        int got_mss = 0, got_ws = 0, got_sack = 0;
+        uint32_t peer_ts = 0;
+        int got_mss = 0, got_ws = 0, got_sack = 0, got_ts = 0;
         if (optlen) {
             parse_tcp_options(opt, optlen, &peer_mss, &got_mss, &peer_ws,
                               &got_ws, &got_sack);
+            got_ts = parse_timestamp(opt, optlen, &peer_ts);
             parse_sack_blocks(c, opt, optlen);
         }
         c->sack_ok = got_sack;
@@ -1455,8 +1598,10 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
             c->peer_mss = peer_mss;
             trace_event(s, c, TRACE_OPT, "peer_mss=%u", peer_mss);
         }
-        /* Record peer scale; finalize when we also offer on SYN-ACK. */
+        /* Record peer scale; finalize when we also offer on SYN-ACK.
+         * Echo the peer TSval on that SYN-ACK via ts_recent. */
         finish_wscale(c, got_ws, peer_ws);
+        finish_timestamps(c, got_ts, peer_ts);
         /* SYN window is never scaled. */
         apply_peer_window(c, wnd, 1);
 
@@ -1470,6 +1615,13 @@ void tcp_input(struct stack *s, uint32_t src, uint32_t dst,
     uint32_t seglen = dlen + ((flags & TCP_SYN) ? 1 : 0) +
                       ((flags & TCP_FIN) ? 1 : 0);
     tcp_send_rst(s, src, th, seglen);
+}
+
+/* RFC 1122 keepalive: SEG.SEQ = snd_nxt - 1, no payload, snd_nxt unchanged.
+ * The byte is already acknowledged, so a live peer answers with an ACK. */
+static void tcp_send_keepalive(struct tcp_conn *c) {
+    tcp_output_data(c, c->snd_nxt - 1, TCP_ACK, NULL, 0, 0);
+    c->stack->keepalive_probes++;
 }
 
 void tcp_tick(struct stack *s, uint32_t now_ms) {
@@ -1490,6 +1642,36 @@ void tcp_tick(struct stack *s, uint32_t now_ms) {
             c->ack_pending = 0;
             tcp_output_data(c, c->snd_nxt, TCP_ACK, NULL, 0, 0);
             s->delayed_acks++;
+        }
+
+        /* Keepalive only when enabled and nothing is in flight. An
+         * unanswered run ends in RST once keepalive_max probes have gone
+         * out and one more interval elapses. */
+        if (s->keepalive &&
+            (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT) &&
+            c->snd_una == c->snd_nxt && !c->fin_queued) {
+            uint32_t idle = s->keepalive_idle_ms ? s->keepalive_idle_ms : 7200000u;
+            uint32_t gap = s->keepalive_int_ms ? s->keepalive_int_ms : 75000u;
+            int max_probes = s->keepalive_max > 0 ? s->keepalive_max : 9;
+            if (c->ka_unanswered == 0) {
+                if ((int32_t)(now_ms - c->last_rx_ms) >= (int32_t)idle) {
+                    tcp_send_keepalive(c);
+                    c->ka_unanswered = 1;
+                    c->ka_deadline_ms = now_ms + gap;
+                }
+            } else if ((int32_t)(now_ms - c->ka_deadline_ms) >= 0) {
+                if (c->ka_unanswered >= max_probes) {
+                    s->keepalive_drops++;
+                    tcp_output_data(c, c->snd_nxt, TCP_RST | TCP_ACK, NULL, 0, 0);
+                    s->resets++;
+                    tcp_notify_close(c);
+                    tcp_free(c);
+                    continue;
+                }
+                tcp_send_keepalive(c);
+                c->ka_unanswered++;
+                c->ka_deadline_ms = now_ms + gap;
+            }
         }
 
         /* Zero-window probe timer → authorize one 1-byte probe. */

@@ -965,6 +965,9 @@ static void test_metrics_json(struct stack *s) {
     CHECK(strstr(buf, "\"icmp_time_exceeded\"") != NULL, "has icmp_time_exceeded");
     CHECK(strstr(buf, "\"icmp_port_unreach\"") != NULL, "has icmp_port_unreach");
     CHECK(strstr(buf, "\"rtt_hist\":[") != NULL, "has rtt_hist array");
+    CHECK(strstr(buf, "\"seg_hist\":[") != NULL, "has seg_hist array");
+    CHECK(strstr(buf, "\"keepalive_probes\"") != NULL, "has keepalive_probes");
+    CHECK(strstr(buf, "\"keepalive_drops\"") != NULL, "has keepalive_drops");
     CHECK(buf[n - 1] == '}', "ends with object close");
 
     /* Tiny buffer must fail cleanly. */
@@ -1975,6 +1978,273 @@ static void test_icmp_port_unreach(struct stack *s) {
     CHECK(s->icmp_port_unreach == before, "counter unchanged for bad checksum");
 }
 
+static void test_seg_hist(void) {
+    printf("test_seg_hist\n");
+    /* Fresh stack. A 15-byte send is bucket 0 ([1, 32)). A full TCP_MSS
+     * (1400) send is bucket 7. SYN and the handshake ACK carry no payload. */
+    static struct stack hs;
+    stack_init(&hs, g_local, cap_output, NULL);
+
+    uint16_t remote_port = 4403;
+    uint16_t lport = 56012;
+    uint32_t peer_isn = 77;
+    static uint8_t seg[2048], pkt[4096];
+
+    cap_reset();
+    struct tcp_conn *c = tcp_connect(&hs, g_peer, remote_port, lport, NULL,
+                                     NULL, NULL, NULL);
+    CHECK(c != NULL, "seg_hist connect");
+    if (!c)
+        return;
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "seg_hist SYN");
+    if (idx < 0)
+        return;
+    uint32_t iss = ntohl(cap_tcp(idx)->seq);
+
+    cap_reset();
+    size_t sl = build_tcp(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port,
+                          lport, NULL, 0, seg);
+    stack_input(&hs, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "seg_hist established");
+
+    uint64_t before = 0;
+    for (int i = 0; i < 8; i++)
+        before += hs.seg_hist[i];
+    CHECK(before == 0, "handshake segments are not counted");
+
+    const char *small = "seg-hist-15byte"; /* 15 bytes → [1, 32) */
+    CHECK(strlen(small) == 15, "small payload is 15 bytes");
+    ssize_t nsent = tcp_send(c, small, strlen(small));
+    CHECK(nsent == 15, "15-byte payload accepted");
+
+    static uint8_t full[TCP_MSS];
+    memset(full, 'B', sizeof(full));
+    nsent = tcp_send(c, full, sizeof(full));
+    CHECK(nsent == (ssize_t)TCP_MSS, "full MSS accepted");
+
+    uint64_t sum = 0;
+    for (int i = 0; i < 8; i++)
+        sum += hs.seg_hist[i];
+    CHECK(hs.seg_hist[0] == 1, "15-byte payload is bucket 0");
+    CHECK(hs.seg_hist[7] == 1, "TCP_MSS payload is the top bucket");
+    CHECK(sum == 2, "only the two data segments were counted");
+
+    char js[4096];
+    size_t jn = stack_metrics_json(&hs, js, sizeof(js));
+    CHECK(jn > 0 && jn == strlen(js), "seg_hist metrics JSON fits");
+    CHECK(strstr(js, "\"seg_hist\":[1,0,0,0,0,0,0,1]") != NULL,
+          "metrics JSON exports seg_hist");
+}
+
+static void test_keepalive(void) {
+    printf("test_keepalive\n");
+    /* Off by default. When enabled: one ACK probe at snd_nxt-1 after the
+     * idle time, then another each interval, then RST once max probes
+     * have gone unanswered. A peer ACK restarts the idle timer. */
+    static struct stack ks;
+    stack_init(&ks, g_local, cap_output, NULL);
+    CHECK(ks.keepalive == 0, "keepalive off by default");
+    CHECK(ks.keepalive_idle_ms == 7200000u, "default idle is 2 hours");
+    ks.keepalive = 1;
+    ks.keepalive_idle_ms = 1000;
+    ks.keepalive_int_ms = 500;
+    ks.keepalive_max = 2;
+
+    uint16_t remote_port = 4404;
+    uint16_t lport = 56013;
+    uint32_t peer_isn = 90;
+    static uint8_t seg[256], pkt[512];
+
+    cap_reset();
+    struct tcp_conn *c = tcp_connect(&ks, g_peer, remote_port, lport, NULL,
+                                     NULL, NULL, NULL);
+    CHECK(c != NULL, "keepalive connect");
+    if (!c)
+        return;
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "keepalive SYN");
+    if (idx < 0)
+        return;
+    uint32_t iss = ntohl(cap_tcp(idx)->seq);
+    uint32_t snd_nxt = iss + 1;
+
+    cap_reset();
+    size_t sl = build_tcp(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port,
+                          lport, NULL, 0, seg);
+    stack_input(&ks, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "keepalive established");
+    CHECK(c->snd_nxt == snd_nxt, "snd_nxt sits just past the SYN");
+
+    cap_reset();
+    stack_tick(&ks, 999);
+    CHECK(cap_find(IP_PROTO_TCP) < 0, "no probe before the idle time");
+    CHECK(ks.keepalive_probes == 0, "probe counter still zero");
+
+    stack_tick(&ks, 1000);
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "idle probe emitted");
+    if (idx < 0)
+        return;
+    struct tcp_hdr *probe = cap_tcp(idx);
+    CHECK(cap_tcp_dlen(idx) == 0, "probe carries no payload");
+    CHECK((probe->flags & TCP_ACK) != 0, "probe is an ACK");
+    CHECK((probe->flags & TCP_RST) == 0, "first probe is not a reset");
+    CHECK(ntohl(probe->seq) == snd_nxt - 1, "probe seq is snd_nxt - 1");
+    CHECK(c->snd_nxt == snd_nxt, "probe does not consume sequence space");
+    CHECK(ks.keepalive_probes == 1, "one keepalive probe");
+    CHECK(c->state == TCP_ESTABLISHED, "still established after the probe");
+
+    /* Peer answers. The unanswered run must not continue on the old timer. */
+    cap_reset();
+    sl = build_tcp(peer_isn + 1, snd_nxt, TCP_ACK, remote_port, lport, NULL, 0,
+                   seg);
+    stack_input(&ks, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    stack_tick(&ks, 1500);
+    CHECK(ks.keepalive_probes == 1, "peer ACK restarts the idle timer");
+
+    cap_reset();
+    stack_tick(&ks, 2000);
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0 && (cap_tcp(idx)->flags & TCP_RST) == 0, "new idle sends a probe");
+    CHECK(ks.keepalive_probes == 2, "second probe after a fresh idle");
+
+    /* Silence from here: interval 500, max 2, so one more probe then RST. */
+    cap_reset();
+    stack_tick(&ks, 2500);
+    CHECK(ks.keepalive_probes == 3, "third probe is the second unanswered");
+    CHECK(c->used, "still up after max-1 unanswered probes");
+
+    cap_reset();
+    stack_tick(&ks, 3000);
+    CHECK(ks.keepalive_drops == 1, "drop after max unanswered probes");
+    CHECK(!c->used, "TCB released");
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0 && (cap_tcp(idx)->flags & TCP_RST) != 0, "abort sends RST");
+
+    char js[4096];
+    size_t jn = stack_metrics_json(&ks, js, sizeof(js));
+    CHECK(jn > 0 && jn == strlen(js), "keepalive metrics JSON fits");
+    CHECK(strstr(js, "\"keepalive_probes\":3") != NULL, "JSON exports probes");
+    CHECK(strstr(js, "\"keepalive_drops\":1") != NULL, "JSON exports drops");
+}
+
+/* First timestamp option. Returns 1 and the two 32-bit fields. */
+static int opts_have_ts(const uint8_t *opt, size_t optlen, uint32_t *tsval,
+                        uint32_t *tsecr, size_t *kind_at) {
+    size_t i = 0;
+    while (i < optlen) {
+        if (opt[i] == TCPOPT_EOL)
+            break;
+        if (opt[i] == TCPOPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= optlen)
+            break;
+        uint8_t olen = opt[i + 1];
+        if (olen < 2 || i + olen > optlen)
+            break;
+        if (opt[i] == TCPOPT_TIMESTAMP && olen == TCPOLEN_TIMESTAMP) {
+            const uint8_t *p = opt + i + 2;
+            if (tsval)
+                *tsval = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+            if (tsecr)
+                *tsecr = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) |
+                         ((uint32_t)p[6] << 8) | (uint32_t)p[7];
+            if (kind_at)
+                *kind_at = i;
+            return 1;
+        }
+        i += olen;
+    }
+    return 0;
+}
+
+static void test_timestamps(void) {
+    printf("test_timestamps\n");
+    static struct stack off;
+    stack_init(&off, g_local, cap_output, NULL);
+    CHECK(off.timestamps == 0, "timestamps off by default");
+
+    uint16_t remote_port = 4405;
+    uint16_t lport = 56014;
+    static uint8_t seg[256], pkt[512];
+    cap_reset();
+    struct tcp_conn *plain = tcp_connect(&off, g_peer, remote_port, lport, NULL,
+                                         NULL, NULL, NULL);
+    CHECK(plain != NULL, "timestamps-off connect");
+    int idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "timestamps-off SYN");
+    if (idx >= 0) {
+        struct tcp_hdr *syn = cap_tcp(idx);
+        size_t doff = TCP_DATA_OFFSET(syn);
+        const uint8_t *opt = (const uint8_t *)syn + sizeof(*syn);
+        size_t optlen = doff > sizeof(*syn) ? doff - sizeof(*syn) : 0;
+        CHECK(!opts_have_ts(opt, optlen, NULL, NULL, NULL),
+              "timestamps-off SYN has no kind 8");
+    }
+
+    static struct stack on;
+    stack_init(&on, g_local, cap_output, NULL);
+    on.timestamps = 1;
+    remote_port = 4406;
+    lport = 56015;
+    cap_reset();
+    struct tcp_conn *c = tcp_connect(&on, g_peer, remote_port, lport, NULL, NULL,
+                                     NULL, NULL);
+    CHECK(c != NULL, "timestamps connect");
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "timestamp SYN");
+    if (!c || idx < 0)
+        return;
+
+    struct tcp_hdr *syn = cap_tcp(idx);
+    size_t doff = TCP_DATA_OFFSET(syn);
+    const uint8_t *opt = (const uint8_t *)syn + sizeof(*syn);
+    size_t optlen = doff > sizeof(*syn) ? doff - sizeof(*syn) : 0;
+    uint32_t tsval = 1, tsecr = 1;
+    size_t kind_at = 1;
+    CHECK(opts_have_ts(opt, optlen, &tsval, &tsecr, &kind_at),
+          "SYN contains kind 8");
+    CHECK(tsecr == 0, "active SYN TSecr is 0");
+    CHECK(tsval == on.now_ms, "SYN TSval is now_ms");
+    CHECK(kind_at % 4 == 0, "timestamp kind is 4-byte aligned");
+    CHECK(optlen == 20, "SYN options are MSS, SACK-permitted, and timestamp");
+    uint32_t iss = ntohl(syn->seq);
+
+    uint8_t popts[12] = {TCPOPT_NOP, TCPOPT_NOP, TCPOPT_TIMESTAMP,
+                         TCPOLEN_TIMESTAMP};
+    uint32_t peer_ts = htonl(0x11111111u);
+    uint32_t echo = htonl(tsval);
+    memcpy(popts + 4, &peer_ts, 4);
+    memcpy(popts + 8, &echo, 4);
+    uint32_t peer_isn = 4242;
+    cap_reset();
+    size_t sl = build_tcp_opts(peer_isn, iss + 1, TCP_SYN | TCP_ACK, remote_port,
+                               lport, popts, sizeof(popts), NULL, 0, seg);
+    stack_input(&on, pkt, build_ip(IP_PROTO_TCP, g_peer, g_local, seg, sl, pkt));
+    CHECK(c->state == TCP_ESTABLISHED, "timestamps established");
+    CHECK(c->ts_ok, "ts_ok negotiated");
+    CHECK(c->ts_recent == 0x11111111u, "ts_recent is the peer TSval");
+
+    idx = cap_find(IP_PROTO_TCP);
+    CHECK(idx >= 0, "handshake ACK");
+    if (idx < 0)
+        return;
+    struct tcp_hdr *ack = cap_tcp(idx);
+    doff = TCP_DATA_OFFSET(ack);
+    opt = (const uint8_t *)ack + sizeof(*ack);
+    optlen = doff > sizeof(*ack) ? doff - sizeof(*ack) : 0;
+    uint32_t ack_ts = 0, ack_ecr = 0;
+    CHECK((ack->flags & TCP_ACK) != 0, "handshake reply is an ACK");
+    CHECK(cap_tcp_dlen(idx) == 0, "handshake ACK has no payload");
+    CHECK(opts_have_ts(opt, optlen, &ack_ts, &ack_ecr, NULL),
+          "ACK carries a timestamp");
+    CHECK(ack_ecr == 0x11111111u, "ACK echoes the peer TSval");
+}
+
 static void test_rtt_hist(void) {
     printf("test_rtt_hist\n");
     /* Fresh stack so now_ms starts at 0. A 15 ms sample is bucket 1,
@@ -2080,6 +2350,9 @@ int main(void) {
     test_sack_retransmit_skip();
     test_icmp_time_exceeded(&s);
     test_icmp_port_unreach(&s);
+    test_seg_hist();
+    test_keepalive();
+    test_timestamps();
     test_rtt_hist();
 
     printf("\n%d checks, %d failures\n", g_checks, g_fails);

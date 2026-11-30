@@ -107,7 +107,30 @@ code 3, `icmp_port_unreach`); a bad checksum is dropped with no reply.
 Karn-safe RTT samples are
 counted in `rtt_hist[8]` — `[0,10)`, `[10,20)`, `[20,50)`, `[50,100)`,
 `[100,200)`, `[200,500)`, `[500,1000)`, `≥1000` ms — and exported as
-`"rtt_hist"` in the metrics JSON.
+`"rtt_hist"` in the metrics JSON. Payload bytes on emitted TCP data
+segments (retransmits included, pure ACKs omitted) are counted in
+`seg_hist[8]` — `[1,32)`, `[32,64)`, `[64,128)`, `[128,256)`,
+`[256,512)`, `[512,1024)`, `[1024,1400)`, `≥1400` — and exported as
+`"seg_hist"`.
+
+## TCP keepalive
+
+Off by default. `usertcp --keepalive` (or `stack->keepalive = 1`) sends an
+ACK probe with sequence `snd_nxt - 1` and no payload after
+`keepalive_idle_ms` of silence (default 2 hours) while nothing is in
+flight. Further probes are `keepalive_int_ms` apart (default 75 seconds).
+After `keepalive_max` unanswered probes (default 9) the stack sends RST
+and drops the connection. Any segment from the peer restarts the timer.
+Counters: `keepalive_probes`, `keepalive_drops`.
+
+## TCP timestamps
+
+Off by default. `usertcp --timestamps` (or `stack->timestamps = 1`) offers
+RFC 7323 timestamps on the SYN and SYN-ACK. TSval is `now_ms`. The active
+SYN sends TSecr 0; the SYN-ACK echoes the peer's TSval. Later ACK segments
+carry the option only after both sides have sent it (`ts_ok`). A timestamp
+that is older in signed 32-bit order does not update `ts_recent`, and the
+segment is still accepted.
 
 ## Nagle
 
@@ -141,7 +164,9 @@ without keep-alive still tears down after the response.
 - **Counters** on `struct stack`: `rx/tx_packets`, `rx/tx_bytes`,
   `retransmits`, `resets`, `dup_acks`, `fast_retransmits`, `rto_events`,
   `delayed_acks`, `zwp_probes`, `sack_blocks_sent`, `sack_bytes_skipped`,
-  `icmp_time_exceeded`, `rtt_hist[8]`
+  `icmp_time_exceeded`, `icmp_port_unreach`, `keepalive_probes`,
+  `keepalive_drops`, `rtt_hist[8]`, `seg_hist[8]`. Timestamp negotiation
+  is per connection (`ts_ok`), not a stack counter.
 - **Per-connection**: `cwnd`, `ssthresh`, `peer_mss`, `wscale`,
   `bytes_sent/acked`, `segs_sent/rexmit`, `max_cwnd_seen`
 - **`stack_dump(s, FILE*)`** — text dump of counters + every active TCB

@@ -60,6 +60,8 @@ static void usage(const char *argv0) {
             "      --wscale        advertise TCP window scale (shift %d)\n"
             "      --nagle         enable Nagle coalescing of small sends\n"
             "      --trace         record structured TCP events (GET /_admin/trace)\n"
+            "      --keepalive     TCP keepalive probes after 2h idle\n"
+            "      --timestamps    advertise RFC 7323 TCP timestamps\n"
             "\n"
             "Environment:\n"
             "  USERTCP_PCAP=PATH   same as --pcap PATH\n"
@@ -87,6 +89,8 @@ int main(int argc, char **argv) {
     int window_scale = 0;
     int nagle = 0;
     int trace = 0;
+    int keepalive = 0;
+    int timestamps = 0;
     const char *pcap_path = getenv("USERTCP_PCAP");
 
     for (int i = 1; i < argc; i++) {
@@ -112,6 +116,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--trace") == 0) {
             trace = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--keepalive") == 0) {
+            keepalive = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--timestamps") == 0) {
+            timestamps = 1;
             continue;
         }
         if (strcmp(argv[i], "--pcap") == 0) {
@@ -165,14 +177,17 @@ int main(int argc, char **argv) {
     stack.window_scale = window_scale;
     stack.nagle = nagle;
     stack.trace = trace;
+    stack.keepalive = keepalive;
+    stack.timestamps = timestamps;
     g_stack = &stack;
     apps_register(&stack);
 
-    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s%s%s%s\n", ifname,
+    fprintf(stderr, "usertcp up on %s as %s (fd=%d)%s%s%s%s%s%s%s\n", ifname,
             STACK_IP, g_tun_fd, verbose ? " [verbose]" : "",
             delayed_ack ? " [delayed-ack]" : "",
             window_scale ? " [wscale]" : "", nagle ? " [nagle]" : "",
-            trace ? " [trace]" : "");
+            trace ? " [trace]" : "", keepalive ? " [keepalive]" : "",
+            timestamps ? " [timestamps]" : "");
 #if defined(__APPLE__)
     fprintf(stderr,
             "\n  in another terminal, bring the interface up:\n"

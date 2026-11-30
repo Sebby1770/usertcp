@@ -89,9 +89,11 @@ struct tcp_hdr {
 #define TCPOPT_WS             3
 #define TCPOPT_SACK_PERMITTED 4
 #define TCPOPT_SACK           5
+#define TCPOPT_TIMESTAMP      8
 #define TCPOLEN_MSS            4
 #define TCPOLEN_WS             3
 #define TCPOLEN_SACK_PERMITTED 2
+#define TCPOLEN_TIMESTAMP      10
 
 /* ---- Pseudo-header for TCP/UDP checksums (RFC 793 §3.1) -------------- */
 struct pseudo_hdr {

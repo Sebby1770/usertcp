@@ -179,6 +179,18 @@ struct tcp_conn {
     int      zwp_force; /* timer fired: send_pending may emit 1-byte probe */
     uint32_t zwp_deadline_ms;
 
+    /* TCP keepalive (RFC 1122). Idle time is measured from the last
+     * segment we accepted. Unanswered probes use stack->keepalive_*. */
+    uint32_t last_rx_ms;
+    int      ka_unanswered;
+    uint32_t ka_deadline_ms;
+
+    /* RFC 7323 timestamps. ts_ok is set only when we offered the option
+     * and the peer sent one. ts_recent is the latest peer TSval, compared
+     * as a signed 32-bit value. PAWS does not drop segments. */
+    int      ts_ok;
+    uint32_t ts_recent;
+
     /* Per-connection observability. */
     uint64_t bytes_sent, bytes_acked, segs_sent, segs_rexmit;
     uint32_t max_cwnd_seen;

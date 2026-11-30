@@ -26,8 +26,8 @@ adds the tests + debugging workflow that proves it works.
 - ⏳ **M10** TLS → HTTPS
 - 🟡 **M11** Observability — `stack_dump`, counters, admin HTTP,
   **JSON metrics**, **structured event ring** (`/_admin/trace`), pcap,
-  `--verbose` / `--trace` / `--delayed-ack`; **RTT histogram** done,
-  segment-size histogram still open
+  `--verbose` / `--trace` / `--delayed-ack`; **RTT histogram** and
+  **segment-size histogram** (`seg_hist[8]`) done
 
 The protocol core is unit-tested on the host with no TUN and no root
 (`make test`).
@@ -373,7 +373,8 @@ Wireshark to decrypt the capture.
 4. `/_admin/metrics` JSON counters + brief per-conn stats. ✅
 5. Counters: bytes in/out, retransmits, dup ACKs, RTO hits,
    delayed ACKs, ZWP probes. ✅ **RTT histogram** ✅ (v0.6).
-   Segment-size histogram still open.
+   **Segment-size histogram** ✅ (v0.8). **TCP keepalive** ✅ (v0.9).
+   **TCP timestamps** ✅ (v0.10, no PAWS).
 
 **Stretch.** Built-in REPL; Perfetto/Chrome-trace integration for
 packet-flow flame graphs.

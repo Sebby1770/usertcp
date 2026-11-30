@@ -14,6 +14,11 @@ void stack_init(struct stack *s, uint32_t local_ip, stack_output_fn out,
     /* Seed for ISN selection; mixed with time and the 4-tuple per RFC 6528
      * spirit (not cryptographic — this is a learning stack). */
     s->isn_base = local_ip * 2654435761u;
+    /* RFC 1122 suggests a 2 hour idle; Linux retries about every 75s, 9 times.
+     * Probes stay off until stack->keepalive is set. */
+    s->keepalive_idle_ms = 7200000u;
+    s->keepalive_int_ms = 75000u;
+    s->keepalive_max = 9;
 }
 
 /* Print dotted-quad from a network-order IPv4 address. */
@@ -63,8 +68,24 @@ void stack_dump(struct stack *s, FILE *out) {
             (unsigned long long)s->rtt_hist[6],
             (unsigned long long)s->rtt_hist[7]);
     fprintf(out,
-            "now_ms=%u delayed_ack=%d window_scale=%d nagle=%d trace=%d\n\n",
-            s->now_ms, s->delayed_ack, s->window_scale, s->nagle, s->trace);
+            "seg_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)s->seg_hist[0],
+            (unsigned long long)s->seg_hist[1],
+            (unsigned long long)s->seg_hist[2],
+            (unsigned long long)s->seg_hist[3],
+            (unsigned long long)s->seg_hist[4],
+            (unsigned long long)s->seg_hist[5],
+            (unsigned long long)s->seg_hist[6],
+            (unsigned long long)s->seg_hist[7]);
+    fprintf(out,
+            "keepalive_probes=%llu keepalive_drops=%llu\n",
+            (unsigned long long)s->keepalive_probes,
+            (unsigned long long)s->keepalive_drops);
+    fprintf(out,
+            "now_ms=%u delayed_ack=%d window_scale=%d nagle=%d trace=%d "
+            "keepalive=%d timestamps=%d\n\n",
+            s->now_ms, s->delayed_ack, s->window_scale, s->nagle, s->trace,
+            s->keepalive, s->timestamps);
 
     int nconn = 0;
     for (int i = 0; i < TCP_MAX_CONNS; i++) {
@@ -80,9 +101,9 @@ void stack_dump(struct stack *s, FILE *out) {
         fprintf(out, "  snd_una=%u snd_nxt=%u rcv_nxt=%u snd_wnd=%u\n",
                 c->snd_una, c->snd_nxt, c->rcv_nxt, c->snd_wnd);
         fprintf(out,
-                "  peer_mss=%u wscale_ok=%d snd_wscale=%u rcv_wscale=%u sack_ok=%d\n",
+                "  peer_mss=%u wscale_ok=%d snd_wscale=%u rcv_wscale=%u sack_ok=%d ts_ok=%d\n",
                 c->peer_mss, c->wscale_ok, c->snd_wscale, c->rcv_wscale,
-                c->sack_ok);
+                c->sack_ok, c->ts_ok);
         fprintf(out,
                 "  cwnd=%u ssthresh=%u dup_acks=%d in_fr=%d recover=%u "
                 "max_cwnd=%u\n",
@@ -119,8 +140,10 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         "\"sack_blocks_sent\":%llu,\"sack_bytes_skipped\":%llu,"
         "\"icmp_time_exceeded\":%llu,\"icmp_port_unreach\":%llu,"
         "\"rtt_hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
+        "\"seg_hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
+        "\"keepalive_probes\":%llu,\"keepalive_drops\":%llu,"
         "\"delayed_ack\":%s,\"window_scale\":%s,\"nagle\":%s,"
-        "\"trace\":%s,\"now_ms\":%u,\"connections\":[",
+        "\"trace\":%s,\"timestamps\":%s,\"now_ms\":%u,\"connections\":[",
         (unsigned long long)s->rx_packets, (unsigned long long)s->tx_packets,
         (unsigned long long)s->rx_bytes, (unsigned long long)s->tx_bytes,
         (unsigned long long)s->retransmits, (unsigned long long)s->resets,
@@ -137,9 +160,16 @@ size_t stack_metrics_json(struct stack *s, char *buf, size_t buflen) {
         (unsigned long long)s->rtt_hist[2], (unsigned long long)s->rtt_hist[3],
         (unsigned long long)s->rtt_hist[4], (unsigned long long)s->rtt_hist[5],
         (unsigned long long)s->rtt_hist[6], (unsigned long long)s->rtt_hist[7],
+        (unsigned long long)s->seg_hist[0], (unsigned long long)s->seg_hist[1],
+        (unsigned long long)s->seg_hist[2], (unsigned long long)s->seg_hist[3],
+        (unsigned long long)s->seg_hist[4], (unsigned long long)s->seg_hist[5],
+        (unsigned long long)s->seg_hist[6], (unsigned long long)s->seg_hist[7],
+        (unsigned long long)s->keepalive_probes,
+        (unsigned long long)s->keepalive_drops,
         s->delayed_ack ? "true" : "false",
         s->window_scale ? "true" : "false", s->nagle ? "true" : "false",
-        s->trace ? "true" : "false", s->now_ms);
+        s->trace ? "true" : "false",
+        s->timestamps ? "true" : "false", s->now_ms);
     if (n < 0 || (size_t)n >= buflen)
         return 0;
 
